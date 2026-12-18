@@ -1,0 +1,14 @@
+# POR VERIFICAR: Shorebird CLI (v1.6.118) está instalado, pero las credenciales locales
+# están expiradas ("Failed to refresh credentials").
+#
+# Para habilitar OTA patches de Dart antes del Release Base del Día 1:
+#   1. git config --system core.longpaths true
+#   2. shorebird logout
+#   3. shorebird login
+#   4. shorebird init --force --display-name DarkEther
+#
+# `shorebird init` reemplazará este placeholder con el `app_id` real y añadirá
+# `shorebird.yaml` en `flutter.assets` dentro de `pubspec.yaml`.
+#
+# app_id: <REPLACE_VIA_SHOREBIRD_INIT>
+# auto_update: true
