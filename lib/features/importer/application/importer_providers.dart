@@ -60,12 +60,14 @@ class ImporterQueueNotifier extends Notifier<ImporterQueueState> {
   static const Uuid _uuid = Uuid();
 
   StreamSubscription<ExtractionProgress>? _progressSubscription;
+  Future<void> _queueTail = Future<void>.value();
 
   @override
   ImporterQueueState build() {
     final gateway = ref.watch(extractorGatewayProvider);
     _progressSubscription?.cancel();
     _progressSubscription = gateway.progressStream.listen(_handleProgressEvent);
+    _queueTail = Future<void>.value();
 
     ref.onDispose(() {
       _progressSubscription?.cancel();
@@ -75,12 +77,43 @@ class ImporterQueueNotifier extends Notifier<ImporterQueueState> {
     return const ImporterQueueState();
   }
 
+  /// Runs [action] strictly in queue order and guarantees the turn is always
+  /// released in `finally` even when an extraction throws or is cancelled.
+  Future<T> _runSerialized<T>(Future<T> Function() action) {
+    final previousTurn = _queueTail;
+    final turnDone = Completer<void>();
+    _queueTail = turnDone.future;
+
+    return () async {
+      try {
+        await previousTurn;
+      } catch (_) {
+        // Prior failures must never stall subsequent queued items.
+      }
+      try {
+        return await action();
+      } finally {
+        if (!turnDone.isCompleted) {
+          turnDone.complete();
+        }
+      }
+    }();
+  }
+
   /// Initializes the native `youtubedl-android` + FFmpeg runtime idempotently.
+  ///
+  /// Resets `engineInitialized` to `false` on error so subsequent retries can
+  /// recover cleanly without getting stuck.
   Future<bool> ensureEngineInitialized() async {
     if (state.engineInitialized) return true;
-    final initialized = await ref.read(extractorGatewayProvider).initEngine();
-    state = state.copyWith(engineInitialized: initialized);
-    return initialized;
+    try {
+      final initialized = await ref.read(extractorGatewayProvider).initEngine();
+      state = state.copyWith(engineInitialized: initialized);
+      return initialized;
+    } catch (_) {
+      state = state.copyWith(engineInitialized: false);
+      rethrow;
+    }
   }
 
   /// Enqueues and executes a YouTube or TikTok URL audio extraction.
@@ -102,41 +135,67 @@ class ImporterQueueNotifier extends Notifier<ImporterQueueState> {
         taskId: taskId,
         label: trimmedUrl,
         sourceType: sourceType,
-        status: ImportTaskStatus.fetching,
+        status: ImportTaskStatus.queued,
         progress: 0.0,
+        message: 'En cola de extracción...',
         sourceUrl: trimmedUrl,
         targetPlaylistId: playlistId,
         createdAt: DateTime.now().toUtc(),
       ),
     );
 
-    try {
-      await ensureEngineInitialized();
-      final track = await ref.read(localAudioImporterProvider).importFromUrl(
-            url: trimmedUrl,
-            format: format,
-            playlistId: playlistId,
-            category: category,
-            genre: genre,
-            taskId: taskId,
-          );
-      _markCompleted(taskId, track);
-      return track;
-    } on ImporterException catch (error) {
-      if (error.isCancelled) {
-        _markCancelled(taskId, error.message);
-      } else {
-        _markFailed(taskId, error.message);
+    return _runSerialized<Track?>(() async {
+      final current = state.findById(taskId);
+      if (current == null || current.status == ImportTaskStatus.cancelled) {
+        return null;
       }
-      return null;
-    } catch (error) {
-      _markFailed(taskId, error.toString());
-      return null;
-    }
+
+      _upsertTask(
+        current.copyWith(
+          status: ImportTaskStatus.fetching,
+          progress: 0.05,
+          message: 'Preparando extracción...',
+        ),
+      );
+
+      try {
+        final initialized = await ensureEngineInitialized();
+        if (!initialized) {
+          _markFailed(
+            taskId,
+            'El motor extractor no pudo inicializarse. Intenta nuevamente.',
+          );
+          return null;
+        }
+        final track = await ref.read(localAudioImporterProvider).importFromUrl(
+              url: trimmedUrl,
+              format: format,
+              playlistId: playlistId,
+              category: category,
+              genre: genre,
+              taskId: taskId,
+            );
+        _markCompleted(taskId, track);
+        return track;
+      } on ImporterException catch (error) {
+        if (error.isCancelled) {
+          _markCancelled(taskId, error.message);
+        } else {
+          _markFailed(taskId, error.message);
+        }
+        return null;
+      } catch (error) {
+        _markFailed(taskId, error.toString());
+        return null;
+      }
+    });
   }
 
   /// Enqueues and imports a local audio file (`.mp3`/`.m4a`/`.wav`/`.flac`)
-  /// or local `.mp4` gallery video.
+  /// or local `.mp4`/`.mov` gallery video.
+  ///
+  /// Local `.mp4` videos with AAC audio run via Android's native `MediaExtractor`
+  /// + `MediaMuxer` fast path without requiring `YoutubeDL` initialization.
   Future<Track?> enqueueLocalFile({
     required String filePath,
     String format = 'm4a',
@@ -153,38 +212,54 @@ class ImporterQueueNotifier extends Notifier<ImporterQueueState> {
         label: p.basename(filePath),
         sourceType:
             isVideo ? TrackSourceType.localVideo : TrackSourceType.localAudio,
-        status: isVideo ? ImportTaskStatus.converting : ImportTaskStatus.saving,
-        progress: isVideo ? 0.0 : 0.25,
+        status: ImportTaskStatus.queued,
+        progress: 0.0,
+        message: 'En cola de importación...',
         targetPlaylistId: playlistId,
         createdAt: DateTime.now().toUtc(),
       ),
     );
 
-    try {
-      if (isVideo) {
-        await ensureEngineInitialized();
+    return _runSerialized<Track?>(() async {
+      final current = state.findById(taskId);
+      if (current == null || current.status == ImportTaskStatus.cancelled) {
+        return null;
       }
-      final track = await ref.read(localAudioImporterProvider).importLocalFile(
-            sourcePath: filePath,
-            format: format,
-            playlistId: playlistId,
-            category: category,
-            genre: genre,
-            taskId: taskId,
-          );
-      _markCompleted(taskId, track);
-      return track;
-    } on ImporterException catch (error) {
-      if (error.isCancelled) {
-        _markCancelled(taskId, error.message);
-      } else {
-        _markFailed(taskId, error.message);
+
+      _upsertTask(
+        current.copyWith(
+          status:
+              isVideo ? ImportTaskStatus.converting : ImportTaskStatus.saving,
+          progress: isVideo ? 0.05 : 0.25,
+          message: isVideo
+              ? 'Extrayendo audio del video local...'
+              : 'Copiando archivo de audio...',
+        ),
+      );
+
+      try {
+        final track = await ref.read(localAudioImporterProvider).importLocalFile(
+              sourcePath: filePath,
+              format: format,
+              playlistId: playlistId,
+              category: category,
+              genre: genre,
+              taskId: taskId,
+            );
+        _markCompleted(taskId, track);
+        return track;
+      } on ImporterException catch (error) {
+        if (error.isCancelled) {
+          _markCancelled(taskId, error.message);
+        } else {
+          _markFailed(taskId, error.message);
+        }
+        return null;
+      } catch (error) {
+        _markFailed(taskId, error.toString());
+        return null;
       }
-      return null;
-    } catch (error) {
-      _markFailed(taskId, error.toString());
-      return null;
-    }
+    });
   }
 
   /// Opens the file picker and enqueues every selected supported audio/video file.
@@ -199,28 +274,39 @@ class ImporterQueueNotifier extends Notifier<ImporterQueueState> {
         .read(localFilePickerProvider)
         .pickSupportedMediaFiles(allowMultiple: allowMultiple);
 
-    final imported = <Track>[];
-    for (final path in selectedPaths) {
-      final track = await enqueueLocalFile(
-        filePath: path,
-        format: format,
-        playlistId: playlistId,
-        category: category,
-        genre: genre,
-      );
-      if (track != null) {
-        imported.add(track);
-      }
+    if (selectedPaths.isEmpty) {
+      return const <Track>[];
     }
-    return imported;
+
+    // Enqueue all selected files immediately so they appear in the queue right away,
+    // while executing sequentially with guaranteed recovery if any file fails.
+    final futures = <Future<Track?>>[
+      for (final path in selectedPaths)
+        enqueueLocalFile(
+          filePath: path,
+          format: format,
+          playlistId: playlistId,
+          category: category,
+          genre: genre,
+        ),
+    ];
+
+    final results = await Future.wait(futures);
+    return results.whereType<Track>().toList(growable: false);
   }
 
-  /// Cancels an active native extraction job by [taskId].
+  /// Cancels an active or queued extraction job by [taskId].
   Future<bool> cancelTask(String taskId) async {
+    final existing = state.findById(taskId);
+    if (existing != null && existing.status == ImportTaskStatus.queued) {
+      _markCancelled(taskId, 'Extracción cancelada');
+      return true;
+    }
+
     final cancelled =
         await ref.read(extractorGatewayProvider).cancelTask(taskId: taskId);
     if (cancelled) {
-      _markCancelled(taskId, 'Extraction cancelled');
+      _markCancelled(taskId, 'Extracción cancelada');
     }
     return cancelled;
   }
@@ -266,6 +352,7 @@ class ImporterQueueNotifier extends Notifier<ImporterQueueState> {
         status: ImportTaskStatus.completed,
         progress: 1.0,
         clearEta: true,
+        message: 'Listo para reproducir',
         importedTrack: track,
         clearError: true,
       ),

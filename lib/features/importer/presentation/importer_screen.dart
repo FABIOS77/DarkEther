@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'package:darkether/app/di.dart';
 import 'package:darkether/core/models/playlist.dart';
 import 'package:darkether/core/models/track.dart';
 import 'package:darkether/core/theme/dark_ether_theme.dart';
@@ -12,8 +13,9 @@ import 'package:darkether/features/playlists/application/playlist_providers.dart
 import 'package:darkether/shared/widgets/dark_ether_branding.dart';
 import 'package:darkether/shared/widgets/dark_ether_responsive.dart';
 
-/// Importer & Extractor screen consuming Wave 1A's [importerQueueProvider] and
-/// [ytDlpUpdateProvider] without altering their domain/data layers.
+/// Importer & Extractor screen consuming [importerQueueProvider] and
+/// [ytDlpUpdateProvider] with automatic smooth scroll to the extraction queue
+/// and quick-play access on completed tasks.
 class ImporterScreen extends ConsumerStatefulWidget {
   const ImporterScreen({super.key});
 
@@ -25,6 +27,9 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
   final _urlController = TextEditingController();
   final _categoryController = TextEditingController();
   final _genreController = TextEditingController();
+  final _scrollController = ScrollController();
+  final _landscapeQueueScrollController = ScrollController();
+  final _queueSectionKey = GlobalKey();
 
   String? _selectedPlaylistId;
   String _selectedFormat = 'm4a';
@@ -35,7 +40,32 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
     _urlController.dispose();
     _categoryController.dispose();
     _genreController.dispose();
+    _scrollController.dispose();
+    _landscapeQueueScrollController.dispose();
     super.dispose();
+  }
+
+  void _scrollToQueue() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_landscapeQueueScrollController.hasClients) {
+        _landscapeQueueScrollController.animateTo(
+          0,
+          duration: const Duration(milliseconds: 320),
+          curve: Curves.easeOutCubic,
+        );
+        return;
+      }
+      final queueContext = _queueSectionKey.currentContext;
+      if (queueContext != null) {
+        Scrollable.ensureVisible(
+          queueContext,
+          duration: const Duration(milliseconds: 360),
+          curve: Curves.easeOutCubic,
+          alignment: 0.08,
+        );
+      }
+    });
   }
 
   Future<void> _pasteFromClipboard() async {
@@ -58,33 +88,52 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
       return;
     }
 
+    FocusScope.of(context).unfocus();
     setState(() => _urlValidationError = null);
 
-    final track = await ref.read(importerQueueProvider.notifier).enqueueUrl(
+    final targetPlaylistId = _selectedPlaylistId;
+    final pendingTrack = ref.read(importerQueueProvider.notifier).enqueueUrl(
           url: rawUrl,
           format: _selectedFormat,
-          playlistId: _selectedPlaylistId,
+          playlistId: targetPlaylistId,
           category: _categoryController.text.trim(),
           genre: _genreController.text.trim(),
         );
+    _scrollToQueue();
 
+    final track = await pendingTrack;
+    if (!mounted) return;
     if (track != null) {
       _urlController.clear();
-      _refreshLibraryAndPlaylists(_selectedPlaylistId);
+      _refreshLibraryAndPlaylists(targetPlaylistId);
     }
   }
 
   Future<void> _pickLocalFiles() async {
+    final targetPlaylistId = _selectedPlaylistId;
     final imported =
         await ref.read(importerQueueProvider.notifier).pickAndEnqueueFiles(
               format: _selectedFormat,
-              playlistId: _selectedPlaylistId,
+              playlistId: targetPlaylistId,
               category: _categoryController.text.trim(),
               genre: _genreController.text.trim(),
             );
+    if (!mounted) return;
     if (imported.isNotEmpty) {
-      _refreshLibraryAndPlaylists(_selectedPlaylistId);
+      _refreshLibraryAndPlaylists(targetPlaylistId);
+      _scrollToQueue();
     }
+  }
+
+  Future<void> _playImportedTrack(Track track) async {
+    final libraryTracks =
+        ref.read(libraryTracksProvider).asData?.value ?? const <Track>[];
+    final hasTrack = libraryTracks.any((item) => item.id == track.id);
+    final queue = hasTrack ? libraryTracks : <Track>[track, ...libraryTracks];
+    await ref.read(audioEngineControllerProvider).playTrack(
+          track,
+          queue: queue,
+        );
   }
 
   void _refreshLibraryAndPlaylists(String? playlistId) {
@@ -100,6 +149,17 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
   Widget build(BuildContext context) {
     final colors = context.darkEtherColors;
     final textTheme = Theme.of(context).textTheme;
+
+    ref.listen<ImporterQueueState>(importerQueueProvider, (previous, next) {
+      final previousTopId =
+          previous != null && previous.tasks.isNotEmpty
+              ? previous.tasks.first.taskId
+              : null;
+      final nextTopId = next.tasks.isNotEmpty ? next.tasks.first.taskId : null;
+      if (nextTopId != null && nextTopId != previousTopId) {
+        _scrollToQueue();
+      }
+    });
 
     final queueState = ref.watch(importerQueueProvider);
     final updateState = ref.watch(ytDlpUpdateProvider);
@@ -154,51 +214,50 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
           ],
         );
 
-        final formSection = Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            _UrlExtractionCard(
-              urlController: _urlController,
-              categoryController: _categoryController,
-              genreController: _genreController,
-              detectedPlatform: detectedPlatform,
-              validationError: _urlValidationError,
-              selectedPlaylistId: effectivePlaylistId,
-              playlists: playlists,
-              selectedFormat: _selectedFormat,
-              compact: compact,
-              onUrlChanged: (_) => setState(() {
-                if (_urlValidationError != null) _urlValidationError = null;
-              }),
-              onPaste: _pasteFromClipboard,
-              onPlaylistChanged: (value) =>
-                  setState(() => _selectedPlaylistId = value),
-              onFormatChanged: (value) =>
-                  setState(() => _selectedFormat = value),
-              onSubmit: _extractUrl,
-            ),
-            SizedBox(height: compact ? 8 : 12),
-            _LocalFilesImportCard(
-              compact: compact,
-              onPickFiles: _pickLocalFiles,
-            ),
-            SizedBox(height: compact ? 8 : 12),
-            _YtDlpEngineCard(
-              updateState: updateState,
-              compact: compact,
-              onUpdate: () =>
-                  ref.read(ytDlpUpdateProvider.notifier).checkAndUpdate(),
-            ),
-          ],
+        final urlExtractionCard = _UrlExtractionCard(
+          urlController: _urlController,
+          categoryController: _categoryController,
+          genreController: _genreController,
+          detectedPlatform: detectedPlatform,
+          validationError: _urlValidationError,
+          selectedPlaylistId: effectivePlaylistId,
+          playlists: playlists,
+          selectedFormat: _selectedFormat,
+          compact: compact,
+          onUrlChanged: (_) => setState(() {
+            if (_urlValidationError != null) _urlValidationError = null;
+          }),
+          onPaste: _pasteFromClipboard,
+          onPlaylistChanged: (value) =>
+              setState(() => _selectedPlaylistId = value),
+          onFormatChanged: (value) =>
+              setState(() => _selectedFormat = value),
+          onSubmit: _extractUrl,
         );
 
-        final queueSection = _ExtractionQueueCard(
-          queueState: queueState,
+        final localFilesCard = _LocalFilesImportCard(
           compact: compact,
-          onCancelTask: (taskId) =>
-              ref.read(importerQueueProvider.notifier).cancelTask(taskId),
-          onClearFinished: () =>
-              ref.read(importerQueueProvider.notifier).clearFinished(),
+          onPickFiles: _pickLocalFiles,
+        );
+
+        final queueSection = KeyedSubtree(
+          key: _queueSectionKey,
+          child: _ExtractionQueueCard(
+            queueState: queueState,
+            compact: compact,
+            onCancelTask: (taskId) =>
+                ref.read(importerQueueProvider.notifier).cancelTask(taskId),
+            onClearFinished: () =>
+                ref.read(importerQueueProvider.notifier).clearFinished(),
+            onPlayTrack: _playImportedTrack,
+          ),
+        );
+
+        final ytDlpEngineCard = _YtDlpEngineCard(
+          updateState: updateState,
+          compact: compact,
+          onUpdate: () =>
+              ref.read(ytDlpUpdateProvider.notifier).checkAndUpdate(),
         );
 
         if (isLandscape) {
@@ -215,12 +274,27 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
                     children: <Widget>[
                       Expanded(
                         flex: 6,
-                        child: SingleChildScrollView(child: formSection),
+                        child: SingleChildScrollView(
+                          controller: _scrollController,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
+                              urlExtractionCard,
+                              SizedBox(height: compact ? 8 : 12),
+                              localFilesCard,
+                              SizedBox(height: compact ? 8 : 12),
+                              ytDlpEngineCard,
+                            ],
+                          ),
+                        ),
                       ),
                       const SizedBox(width: 12),
                       Expanded(
                         flex: 5,
-                        child: SingleChildScrollView(child: queueSection),
+                        child: SingleChildScrollView(
+                          controller: _landscapeQueueScrollController,
+                          child: queueSection,
+                        ),
                       ),
                     ],
                   ),
@@ -230,26 +304,34 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
           );
         }
 
-        return ListView(
+        return SingleChildScrollView(
+          controller: _scrollController,
           padding: EdgeInsets.fromLTRB(pad, compact ? 10 : 14, pad, 24),
-          children: <Widget>[
-            header,
-            SizedBox(height: compact ? 8 : 14),
-            formSection,
-            SizedBox(height: compact ? 8 : 12),
-            queueSection,
-            if (queueState.tasks.isEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text(
-                  'Los archivos importados se guardan en rutas relativas portables dentro de darkether_media/.',
-                  style: textTheme.labelSmall?.copyWith(
-                    color: colors.textSecondary,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              header,
+              SizedBox(height: compact ? 8 : 14),
+              urlExtractionCard,
+              SizedBox(height: compact ? 8 : 12),
+              localFilesCard,
+              SizedBox(height: compact ? 8 : 12),
+              queueSection,
+              SizedBox(height: compact ? 8 : 12),
+              ytDlpEngineCard,
+              if (queueState.tasks.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Text(
+                    'Los archivos importados se guardan en rutas relativas portables dentro de darkether_media/.',
+                    style: textTheme.labelSmall?.copyWith(
+                      color: colors.textSecondary,
+                    ),
+                    textAlign: TextAlign.center,
                   ),
-                  textAlign: TextAlign.center,
                 ),
-              ),
-          ],
+            ],
+          ),
         );
       },
     );
@@ -344,7 +426,7 @@ class _UrlExtractionCard extends StatelessWidget {
               onSubmitted: (_) => onSubmit(),
               decoration: InputDecoration(
                 isDense: compact,
-                hintText: 'https://youtube.com/... o https://tiktok.com/...',
+                hintText: 'https://youtube.com/... o https://vt.tiktok.com/...',
                 errorText: validationError,
                 suffixIcon: IconButton(
                   tooltip: 'Pegar enlace',
@@ -495,12 +577,14 @@ class _ExtractionQueueCard extends StatelessWidget {
     required this.compact,
     required this.onCancelTask,
     required this.onClearFinished,
+    required this.onPlayTrack,
   });
 
   final ImporterQueueState queueState;
   final bool compact;
   final ValueChanged<String> onCancelTask;
   final VoidCallback onClearFinished;
+  final ValueChanged<Track> onPlayTrack;
 
   @override
   Widget build(BuildContext context) {
@@ -509,6 +593,7 @@ class _ExtractionQueueCard extends StatelessWidget {
     final hasFinished = queueState.tasks.any((t) => t.status.isTerminal);
 
     return Card(
+      key: const Key('importer_extraction_queue_card'),
       child: Padding(
         padding: EdgeInsets.all(compact ? 10 : 14),
         child: Column(
@@ -550,9 +635,14 @@ class _ExtractionQueueCard extends StatelessWidget {
               for (final task in queueState.tasks)
                 _ImportTaskRow(
                   task: task,
+                  compact: compact,
                   onCancel: task.status.isTerminal
                       ? null
                       : () => onCancelTask(task.taskId),
+                  onPlay: task.status == ImportTaskStatus.completed &&
+                          task.importedTrack != null
+                      ? () => onPlayTrack(task.importedTrack!)
+                      : null,
                 ),
           ],
         ),
@@ -564,18 +654,22 @@ class _ExtractionQueueCard extends StatelessWidget {
 class _ImportTaskRow extends StatelessWidget {
   const _ImportTaskRow({
     required this.task,
+    required this.compact,
     this.onCancel,
+    this.onPlay,
   });
 
   final ImportTaskItem task;
+  final bool compact;
   final VoidCallback? onCancel;
+  final VoidCallback? onPlay;
 
   String _stageLabel(ImportTaskStatus status) {
     return switch (status) {
       ImportTaskStatus.queued => 'En cola',
       ImportTaskStatus.fetching => 'Obteniendo metadatos (fetching)',
       ImportTaskStatus.downloading => 'Descargando audio (downloading)',
-      ImportTaskStatus.converting => 'Convirtiendo con FFmpeg (converting)',
+      ImportTaskStatus.converting => 'Extrayendo audio (converting)',
       ImportTaskStatus.saving => 'Guardando en biblioteca',
       ImportTaskStatus.completed => 'Importación completada',
       ImportTaskStatus.cancelled => 'Cancelado',
@@ -589,6 +683,7 @@ class _ImportTaskRow extends StatelessWidget {
     final textTheme = Theme.of(context).textTheme;
     final errorColor = Theme.of(context).colorScheme.error;
     final percent = (task.progress * 100).round();
+    final isCompleted = task.status == ImportTaskStatus.completed;
 
     final accent = switch (task.status) {
       ImportTaskStatus.completed => colors.etherGlow,
@@ -606,7 +701,9 @@ class _ImportTaskRow extends StatelessWidget {
         border: Border.all(
           color: task.status == ImportTaskStatus.failed
               ? errorColor.withValues(alpha: 0.6)
-              : colors.surfaceBorder,
+              : isCompleted
+                  ? colors.primaryViolet.withValues(alpha: 0.55)
+                  : colors.surfaceBorder,
         ),
       ),
       child: Column(
@@ -614,6 +711,14 @@ class _ImportTaskRow extends StatelessWidget {
         children: <Widget>[
           Row(
             children: <Widget>[
+              if (isCompleted) ...<Widget>[
+                Icon(
+                  Icons.check_circle_rounded,
+                  size: 16,
+                  color: colors.etherGlow,
+                ),
+                const SizedBox(width: 6),
+              ],
               Expanded(
                 child: Text(
                   task.label,
@@ -622,7 +727,24 @@ class _ImportTaskRow extends StatelessWidget {
                   style: textTheme.titleSmall,
                 ),
               ),
-              if (onCancel != null)
+              if (onPlay != null)
+                Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: FilledButton.tonalIcon(
+                    key: Key('importer_play_${task.taskId}'),
+                    onPressed: onPlay,
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.symmetric(
+                        horizontal: compact ? 8 : 10,
+                        vertical: 4,
+                      ),
+                    ),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 17),
+                    label: Text(compact ? 'Play' : 'Reproducir'),
+                  ),
+                )
+              else if (onCancel != null)
                 IconButton(
                   tooltip: 'Cancelar extracción',
                   constraints: const BoxConstraints(
@@ -663,7 +785,8 @@ class _ImportTaskRow extends StatelessWidget {
           ClipRRect(
             borderRadius: BorderRadius.circular(6),
             child: LinearProgressIndicator(
-              value: task.status == ImportTaskStatus.fetching &&
+              value: (task.status == ImportTaskStatus.queued ||
+                          task.status == ImportTaskStatus.fetching) &&
                       task.progress == 0.0
                   ? null
                   : task.progress,
@@ -695,6 +818,7 @@ class _YtDlpEngineCard extends StatelessWidget {
     final textTheme = Theme.of(context).textTheme;
 
     return Card(
+      key: const Key('importer_ytdlp_engine_card'),
       child: Padding(
         padding: EdgeInsets.all(compact ? 10 : 14),
         child: Column(

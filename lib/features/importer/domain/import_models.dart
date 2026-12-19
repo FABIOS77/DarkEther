@@ -12,7 +12,7 @@ abstract final class SupportedMediaFormats {
     'flac',
   };
 
-  static const Set<String> videoExtensions = <String>{'mp4'};
+  static const Set<String> videoExtensions = <String>{'mp4', 'mov'};
 
   static const Set<String> allExtensions = <String>{
     ...audioExtensions,

@@ -331,5 +331,138 @@ void main() {
       container.read(importerQueueProvider.notifier).clearFinished();
       expect(container.read(importerQueueProvider).tasks, isEmpty);
     });
+
+    test('ImporterQueueNotifier recovers immediately after initEngine/extraction failure',
+        () async {
+      var initAttempts = 0;
+      var extractAttempts = 0;
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(methodChannel, (MethodCall call) async {
+        switch (call.method) {
+          case 'initEngine':
+            initAttempts += 1;
+            if (initAttempts == 1) {
+              throw PlatformException(
+                code: 'INIT_FAILED',
+                message: 'Transient unpack failure',
+              );
+            }
+            return true;
+          case 'extractFromUrl':
+            extractAttempts += 1;
+            final args = call.arguments as Map<Object?, Object?>;
+            final outDir = args['outputDir']! as String;
+            final audio = File(p.join(outDir, 'vt_ok.m4a'))
+              ..writeAsBytesSync(<int>[4, 5, 6]);
+            return <String, Object?>{
+              'filePath': audio.path,
+              'title': 'Short TikTok Track',
+              'artist': 'VT Creator',
+              'durationMs': 19000,
+              'artworkPath': null,
+              'sourcePlatform': 'tiktok',
+              'sourceUrl': args['url'],
+            };
+          default:
+            return null;
+        }
+      });
+
+      final container = ProviderContainer(
+        overrides: [
+          extractorGatewayProvider.overrideWithValue(gateway),
+          darkEtherDatabaseProvider.overrideWithValue(database),
+          mediaPathResolverProvider.overrideWithValue(pathResolver),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final notifier = container.read(importerQueueProvider.notifier);
+
+      // Enqueue two tasks back-to-back: first fails initEngine, second must recover cleanly.
+      final firstFuture = notifier.enqueueUrl(
+        url: 'https://vt.tiktok.com/ZSMfail1/',
+      );
+      final secondFuture = notifier.enqueueUrl(
+        url: 'https://vt.tiktok.com/ZSMpass2/',
+      );
+
+      final results = await Future.wait(<Future<Track?>>[firstFuture, secondFuture]);
+      expect(results[0], isNull);
+      expect(results[1], isNotNull);
+      expect(results[1]!.title, 'Short TikTok Track');
+      expect(results[1]!.sourceType, TrackSourceType.tiktok);
+      expect(initAttempts, 2);
+      expect(extractAttempts, 1);
+
+      final tasks = container.read(importerQueueProvider).tasks;
+      expect(tasks, hasLength(2));
+      expect(
+        tasks.where((t) => t.status == ImportTaskStatus.failed),
+        hasLength(1),
+      );
+      expect(
+        tasks.where((t) => t.status == ImportTaskStatus.completed),
+        hasLength(1),
+      );
+      expect(container.read(importerQueueProvider).engineInitialized, isTrue);
+    });
+
+    test('pickAndEnqueueFiles releases queue turn after failing mp4 and imports next mp3',
+        () async {
+      var initEngineCalled = false;
+      final mp4Source = File(p.join(externalSourcesDir.path, 'broken_clip.mp4'))
+        ..writeAsBytesSync(<int>[0, 1, 2]);
+      final mp3Source = File(p.join(externalSourcesDir.path, 'Artist - Good Track.mp3'))
+        ..writeAsBytesSync(<int>[7, 8, 9, 10]);
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(methodChannel, (MethodCall call) async {
+        if (call.method == 'initEngine') {
+          initEngineCalled = true;
+          return true;
+        }
+        if (call.method == 'extractFromLocalVideo') {
+          throw PlatformException(
+            code: 'EXTRACTION_FAILED',
+            message: 'Corrupted MP4 container',
+          );
+        }
+        return null;
+      });
+
+      final container = ProviderContainer(
+        overrides: [
+          extractorGatewayProvider.overrideWithValue(gateway),
+          darkEtherDatabaseProvider.overrideWithValue(database),
+          mediaPathResolverProvider.overrideWithValue(pathResolver),
+          localFilePickerProvider.overrideWithValue(
+            _FakeFilePicker(<String>[mp4Source.path, mp3Source.path]),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final imported = await container
+          .read(importerQueueProvider.notifier)
+          .pickAndEnqueueFiles();
+
+      expect(initEngineCalled, isFalse);
+      expect(imported, hasLength(1));
+      expect(imported.single.title, 'Good Track');
+      expect(imported.single.artist, 'Artist');
+
+      final tasks = container.read(importerQueueProvider).tasks;
+      expect(tasks, hasLength(2));
+      expect(
+        tasks.where((t) => t.status == ImportTaskStatus.failed),
+        hasLength(1),
+      );
+      expect(
+        tasks.where((t) => t.status == ImportTaskStatus.completed),
+        hasLength(1),
+      );
+    });
   });
 }

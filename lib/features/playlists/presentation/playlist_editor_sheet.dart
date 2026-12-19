@@ -9,6 +9,10 @@ import 'package:darkether/shared/widgets/dark_ether_branding.dart';
 
 /// Modal bottom sheet to create or edit a [Playlist], including choosing a
 /// local gallery cover image persisted via relative paths in [MediaPathResolver].
+///
+/// In **Create** mode, form fields and selected cover path are automatically
+/// persisted via [playlistDraftProvider] (`SharedPreferences`) and restored on
+/// reopen until saved or explicitly cleared.
 class PlaylistEditorSheet extends ConsumerStatefulWidget {
   const PlaylistEditorSheet({
     super.key,
@@ -46,18 +50,54 @@ class _PlaylistEditorSheetState extends ConsumerState<PlaylistEditorSheet> {
   String? _selectedLocalCoverPath;
   bool _clearExistingCover = false;
   bool _isSaving = false;
+  bool _userEditedInSession = false;
 
   bool get _isEditing => widget.initialPlaylist != null;
+
+  bool get _hasCreateDraftContent =>
+      !_isEditing &&
+      (_nameController.text.trim().isNotEmpty ||
+          _descriptionController.text.trim().isNotEmpty ||
+          _categoryController.text.trim().isNotEmpty ||
+          _styleController.text.trim().isNotEmpty ||
+          (_selectedLocalCoverPath != null &&
+              _selectedLocalCoverPath!.trim().isNotEmpty));
 
   @override
   void initState() {
     super.initState();
     final initial = widget.initialPlaylist;
-    _nameController = TextEditingController(text: initial?.name ?? '');
-    _descriptionController =
-        TextEditingController(text: initial?.description ?? '');
-    _categoryController = TextEditingController(text: initial?.category ?? '');
-    _styleController = TextEditingController(text: initial?.styleTag ?? '');
+    if (initial != null) {
+      _nameController = TextEditingController(text: initial.name);
+      _descriptionController = TextEditingController(text: initial.description);
+      _categoryController = TextEditingController(text: initial.category);
+      _styleController = TextEditingController(text: initial.styleTag);
+    } else {
+      final draft = ref.read(playlistDraftProvider);
+      _nameController = TextEditingController(text: draft.name);
+      _descriptionController = TextEditingController(text: draft.description);
+      _categoryController = TextEditingController(text: draft.category);
+      _styleController = TextEditingController(text: draft.styleTag);
+      _selectedLocalCoverPath = draft.localCoverPath;
+
+      _restorePersistedDraftIfNeeded();
+    }
+  }
+
+  Future<void> _restorePersistedDraftIfNeeded() async {
+    final restored = await ref.read(playlistDraftProvider.notifier).ensureLoaded();
+    if (!mounted || _isEditing || _userEditedInSession || restored.isEmpty) {
+      return;
+    }
+
+    _nameController.text = restored.name;
+    _descriptionController.text = restored.description;
+    _categoryController.text = restored.category;
+    _styleController.text = restored.styleTag;
+    setState(() {
+      _selectedLocalCoverPath = restored.localCoverPath;
+      _clearExistingCover = false;
+    });
   }
 
   @override
@@ -69,6 +109,34 @@ class _PlaylistEditorSheetState extends ConsumerState<PlaylistEditorSheet> {
     super.dispose();
   }
 
+  void _syncDraft() {
+    if (_isEditing) return;
+    _userEditedInSession = true;
+    ref.read(playlistDraftProvider.notifier).update(
+          name: _nameController.text,
+          description: _descriptionController.text,
+          category: _categoryController.text,
+          styleTag: _styleController.text,
+          localCoverPath: _selectedLocalCoverPath,
+          clearLocalCoverPath: _selectedLocalCoverPath == null,
+        );
+    setState(() {});
+  }
+
+  Future<void> _clearDraft() async {
+    if (_isEditing || _isSaving) return;
+    _userEditedInSession = true;
+    _nameController.clear();
+    _descriptionController.clear();
+    _categoryController.clear();
+    _styleController.clear();
+    setState(() {
+      _selectedLocalCoverPath = null;
+      _clearExistingCover = false;
+    });
+    await ref.read(playlistDraftProvider.notifier).clear();
+  }
+
   Future<void> _pickCoverImage() async {
     final picker = ref.read(playlistCoverPickerProvider);
     final pickedPath = await picker.pickCoverImagePath();
@@ -77,6 +145,7 @@ class _PlaylistEditorSheetState extends ConsumerState<PlaylistEditorSheet> {
       _selectedLocalCoverPath = pickedPath;
       _clearExistingCover = false;
     });
+    _syncDraft();
   }
 
   Future<void> _save() async {
@@ -106,6 +175,7 @@ class _PlaylistEditorSheetState extends ConsumerState<PlaylistEditorSheet> {
           styleTag: _styleController.text.trim(),
           sourceCoverFilePath: _selectedLocalCoverPath,
         );
+        await ref.read(playlistDraftProvider.notifier).clear();
       }
 
       if (!mounted) return;
@@ -151,9 +221,29 @@ class _PlaylistEditorSheetState extends ConsumerState<PlaylistEditorSheet> {
                 ),
               ),
               const SizedBox(height: 16),
-              Text(
-                _isEditing ? 'Editar playlist' : 'Nueva playlist',
-                style: textTheme.headlineSmall,
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      _isEditing ? 'Editar playlist' : 'Nueva playlist',
+                      style: textTheme.headlineSmall,
+                    ),
+                  ),
+                  if (_hasCreateDraftContent)
+                    TextButton.icon(
+                      key: const Key('clear_playlist_draft_button'),
+                      onPressed: _isSaving ? null : _clearDraft,
+                      icon: Icon(
+                        Icons.cleaning_services_outlined,
+                        size: 16,
+                        color: colors.textSecondary,
+                      ),
+                      label: Text(
+                        'Limpiar',
+                        style: TextStyle(color: colors.textSecondary),
+                      ),
+                    ),
+                ],
               ),
               const SizedBox(height: 16),
               Row(
@@ -186,6 +276,7 @@ class _PlaylistEditorSheetState extends ConsumerState<PlaylistEditorSheet> {
                                       _selectedLocalCoverPath = null;
                                       _clearExistingCover = true;
                                     });
+                                    _syncDraft();
                                   },
                             child: Text(
                               'Usar logo DarkEther',
@@ -202,6 +293,7 @@ class _PlaylistEditorSheetState extends ConsumerState<PlaylistEditorSheet> {
               TextFormField(
                 controller: _nameController,
                 textInputAction: TextInputAction.next,
+                onChanged: (_) => _syncDraft(),
                 decoration: const InputDecoration(
                   labelText: 'Nombre de la playlist',
                   hintText: 'Ej. Night Drive Synth',
@@ -218,6 +310,7 @@ class _PlaylistEditorSheetState extends ConsumerState<PlaylistEditorSheet> {
                 controller: _descriptionController,
                 maxLines: 2,
                 textInputAction: TextInputAction.next,
+                onChanged: (_) => _syncDraft(),
                 decoration: const InputDecoration(
                   labelText: 'Descripción (opcional)',
                   hintText: 'Notas, mood o contexto de escucha',
@@ -230,6 +323,7 @@ class _PlaylistEditorSheetState extends ConsumerState<PlaylistEditorSheet> {
                     child: TextFormField(
                       controller: _categoryController,
                       textInputAction: TextInputAction.next,
+                      onChanged: (_) => _syncDraft(),
                       decoration: const InputDecoration(
                         labelText: 'Categoría',
                         hintText: 'Gym, Estudio...',
@@ -241,6 +335,7 @@ class _PlaylistEditorSheetState extends ConsumerState<PlaylistEditorSheet> {
                     child: TextFormField(
                       controller: _styleController,
                       textInputAction: TextInputAction.done,
+                      onChanged: (_) => _syncDraft(),
                       decoration: const InputDecoration(
                         labelText: 'Estilo / Género',
                         hintText: 'Phonk, Lo-Fi...',
@@ -250,15 +345,17 @@ class _PlaylistEditorSheetState extends ConsumerState<PlaylistEditorSheet> {
                 ],
               ),
               const SizedBox(height: 20),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
+              Wrap(
+                alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 10,
+                runSpacing: 8,
                 children: <Widget>[
                   TextButton(
                     onPressed:
                         _isSaving ? null : () => Navigator.of(context).pop(),
                     child: const Text('Cancelar'),
                   ),
-                  const SizedBox(width: 10),
                   FilledButton.icon(
                     onPressed: _isSaving ? null : _save,
                     icon: _isSaving

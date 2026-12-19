@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import 'package:darkether/app/di.dart';
@@ -8,6 +11,207 @@ import 'package:darkether/core/models/playlist.dart';
 import 'package:darkether/core/models/track.dart';
 import 'package:darkether/features/playlists/data/sqlite_playlist_repository.dart';
 import 'package:darkether/features/playlists/domain/playlist_repository.dart';
+
+/// Persisted draft state for the "Crear playlist" modal bottom sheet.
+@immutable
+class PlaylistDraft {
+  const PlaylistDraft({
+    this.name = '',
+    this.description = '',
+    this.category = '',
+    this.styleTag = '',
+    this.localCoverPath,
+  });
+
+  final String name;
+  final String description;
+  final String category;
+  final String styleTag;
+  final String? localCoverPath;
+
+  bool get isEmpty =>
+      name.trim().isEmpty &&
+      description.trim().isEmpty &&
+      category.trim().isEmpty &&
+      styleTag.trim().isEmpty &&
+      (localCoverPath == null || localCoverPath!.trim().isEmpty);
+
+  bool get hasContent => !isEmpty;
+
+  PlaylistDraft copyWith({
+    String? name,
+    String? description,
+    String? category,
+    String? styleTag,
+    String? localCoverPath,
+    bool clearLocalCoverPath = false,
+  }) {
+    return PlaylistDraft(
+      name: name ?? this.name,
+      description: description ?? this.description,
+      category: category ?? this.category,
+      styleTag: styleTag ?? this.styleTag,
+      localCoverPath: clearLocalCoverPath
+          ? null
+          : (localCoverPath ?? this.localCoverPath),
+    );
+  }
+
+  Map<String, Object?> toJson() {
+    return <String, Object?>{
+      'name': name,
+      'description': description,
+      'category': category,
+      'styleTag': styleTag,
+      'localCoverPath': localCoverPath,
+    };
+  }
+
+  factory PlaylistDraft.fromJson(Map<String, Object?> json) {
+    final rawCover = json['localCoverPath'] as String?;
+    return PlaylistDraft(
+      name: (json['name'] as String?) ?? '',
+      description: (json['description'] as String?) ?? '',
+      category: (json['category'] as String?) ?? '',
+      styleTag: (json['styleTag'] as String?) ?? '',
+      localCoverPath:
+          rawCover != null && rawCover.trim().isNotEmpty ? rawCover : null,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is PlaylistDraft &&
+        other.name == name &&
+        other.description == description &&
+        other.category == category &&
+        other.styleTag == styleTag &&
+        other.localCoverPath == localCoverPath;
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(name, description, category, styleTag, localCoverPath);
+}
+
+/// Loader for [SharedPreferences] used by [PlaylistDraftNotifier], overridable in tests.
+final playlistDraftPrefsLoaderProvider =
+    Provider<Future<SharedPreferences> Function()>(
+  (ref) => SharedPreferences.getInstance,
+);
+
+/// Manual Riverpod 3 provider persisting the in-progress Create Playlist draft
+/// across modal dismissals and app restarts via [SharedPreferences].
+final playlistDraftProvider =
+    NotifierProvider<PlaylistDraftNotifier, PlaylistDraft>(
+  PlaylistDraftNotifier.new,
+);
+
+class PlaylistDraftNotifier extends Notifier<PlaylistDraft> {
+  static const String storageKey = 'darkether_create_playlist_draft_v1';
+
+  int _revision = 0;
+  bool _disposed = false;
+  Future<PlaylistDraft>? _initialLoadFuture;
+
+  @override
+  PlaylistDraft build() {
+    _revision = 0;
+    _disposed = false;
+    ref.onDispose(() {
+      _disposed = true;
+    });
+
+    _initialLoadFuture = _loadFromPreferences();
+    return const PlaylistDraft();
+  }
+
+  /// Ensures any persisted draft from [SharedPreferences] has finished loading
+  /// and returns the current [PlaylistDraft].
+  Future<PlaylistDraft> ensureLoaded() async {
+    final pending = _initialLoadFuture;
+    if (pending != null) {
+      await pending;
+    }
+    return state;
+  }
+
+  Future<PlaylistDraft> _loadFromPreferences() async {
+    final startRevision = _revision;
+    try {
+      final prefs = await ref.read(playlistDraftPrefsLoaderProvider)();
+      final rawJson = prefs.getString(storageKey);
+      if (_disposed || _revision != startRevision) {
+        return state;
+      }
+      if (rawJson == null || rawJson.trim().isEmpty) {
+        return state;
+      }
+      final decoded = jsonDecode(rawJson);
+      if (decoded is Map<Object?, Object?>) {
+        final typed = decoded.map<String, Object?>(
+          (key, value) => MapEntry(key.toString(), value),
+        );
+        final restored = PlaylistDraft.fromJson(typed);
+        if (!_disposed && _revision == startRevision) {
+          state = restored;
+        }
+        return restored;
+      }
+    } catch (_) {
+      // Corrupt draft payloads fall back cleanly to an empty draft.
+    }
+    return state;
+  }
+
+  /// Updates the create-playlist draft synchronously and persists it to [SharedPreferences].
+  Future<void> update({
+    String? name,
+    String? description,
+    String? category,
+    String? styleTag,
+    String? localCoverPath,
+    bool clearLocalCoverPath = false,
+  }) async {
+    _revision += 1;
+    final next = state.copyWith(
+      name: name,
+      description: description,
+      category: category,
+      styleTag: styleTag,
+      localCoverPath: localCoverPath,
+      clearLocalCoverPath: clearLocalCoverPath,
+    );
+    state = next;
+    await _persist(next);
+  }
+
+  /// Clears the draft both in memory and in [SharedPreferences].
+  Future<void> clear() async {
+    _revision += 1;
+    state = const PlaylistDraft();
+    try {
+      final prefs = await ref.read(playlistDraftPrefsLoaderProvider)();
+      await prefs.remove(storageKey);
+    } catch (_) {
+      // Best-effort persistence cleanup.
+    }
+  }
+
+  Future<void> _persist(PlaylistDraft draft) async {
+    try {
+      final prefs = await ref.read(playlistDraftPrefsLoaderProvider)();
+      if (draft.isEmpty) {
+        await prefs.remove(storageKey);
+      } else {
+        await prefs.setString(storageKey, jsonEncode(draft.toJson()));
+      }
+    } catch (_) {
+      // Best-effort draft save.
+    }
+  }
+}
 
 /// Manual Riverpod 3 provider for gallery cover picking.
 final playlistCoverPickerProvider = Provider<PlaylistCoverPicker>((ref) {

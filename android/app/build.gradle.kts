@@ -31,7 +31,7 @@ android {
 
     packaging {
         jniLibs {
-            // Required by youtubedl-android so bundled Python/FFmpeg native binaries extract on install.
+            // Required by AGP 8+ + youtubedl-android so bundled Python/FFmpeg binaries extract on install.
             useLegacyPackaging = true
             // Prevent llvm-strip warnings on zip archives packaged as *.zip.so by youtubedl-android.
             keepDebugSymbols += setOf("**/libpython.zip.so", "**/libffmpeg.zip.so")
@@ -39,10 +39,14 @@ android {
     }
 
     buildTypes {
-        release {
+        getByName("release") {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
 }

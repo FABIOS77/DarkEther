@@ -2,9 +2,12 @@ package com.darkether.darkether.extractor
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -30,22 +33,26 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.nio.ByteBuffer
+import java.util.ArrayDeque
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Native Android audio extractor bridge for DarkEther (Wave 1A / AGENT-2).
+ * Native Android audio extractor bridge for DarkEther.
  *
  * Bridges Flutter's [MethodChannel] (`com.darkether.app/extractor/methods`) and
- * [EventChannel] (`com.darkether.app/extractor/progress`) to `youtubedl-android`
- * (`yt-dlp`) and its bundled FFmpeg runtime.
+ * [EventChannel] (`com.darkether.app/extractor/progress`) to:
+ * - `youtubedl-android` (`yt-dlp`) + bundled FFmpeg for YouTube & TikTok URLs.
+ * - Fast native Android [MediaExtractor] + [MediaMuxer] for local MP4/MOV AAC -> M4A.
+ * - Embedded FFmpeg fallback (with explicit `LD_LIBRARY_PATH`) for transcoding
+ *   non-AAC local videos or MP3/Opus/WAV/FLAC target formats.
  *
- * Concurrency rules:
- * - All initialization, network extraction, FFmpeg execution, and file I/O run
- *   strictly on [Dispatchers.IO].
- * - All [MethodChannel.Result] replies and [EventChannel.EventSink] emissions
- *   run strictly on [Dispatchers.Main].
+ * Concurrency & recovery guarantees:
+ * - Initialization failures NEVER leave locks or flags stuck; every retry starts clean.
+ * - All error replies include full readable class/message/cause diagnostics.
+ * - All heavy I/O runs strictly on [Dispatchers.IO]; channel replies run on [Dispatchers.Main].
  */
 class DarkEtherExtractorEngine(
     context: Context,
@@ -60,6 +67,10 @@ class DarkEtherExtractorEngine(
         private const val STATUS_UPDATED = "UPDATED"
         private const val STATUS_ALREADY_UP_TO_DATE = "ALREADY_UP_TO_DATE"
         private const val STATUS_ERROR = "ERROR"
+
+        private const val SOCKET_TIMEOUT_SECONDS = "20"
+        private const val NETWORK_RETRIES = "3"
+        private const val MIN_MUXER_BUFFER_BYTES = 256 * 1024
 
         private val ALLOWED_FORMATS = setOf("m4a", "mp3", "opus", "wav", "flac")
         private val AUDIO_EXTENSIONS = setOf("m4a", "mp3", "opus", "wav", "flac", "ogg", "aac", "webm")
@@ -90,7 +101,9 @@ class DarkEtherExtractorEngine(
 
     private val initMutex = Mutex()
     @Volatile
-    private var isInitialized: Boolean = false
+    private var isYoutubeDlInitialized: Boolean = false
+    @Volatile
+    private var isFfmpegInitialized: Boolean = false
 
     @Volatile
     private var eventSink: EventChannel.EventSink? = null
@@ -141,8 +154,13 @@ class DarkEtherExtractorEngine(
                 val initialized = initEngineInternal()
                 replySuccess(result, initialized)
             } catch (e: Throwable) {
-                Log.e(TAG, "Failed to initialize extractor engine", e)
-                replyError(result, "INIT_FAILED", e.message ?: "Failed to initialize extractor engine")
+                val details = formatThrowable(e)
+                Log.e(TAG, "Failed to initialize extractor engine: $details", e)
+                replyError(
+                    result,
+                    "INIT_FAILED",
+                    "Failed to initialize extractor engine: $details",
+                )
             }
         }
     }
@@ -203,10 +221,10 @@ class DarkEtherExtractorEngine(
                     emitProgress(taskId, 0.0, "error", message = "Extraction cancelled")
                     replyError(result, "CANCELLED", "Extraction cancelled", taskId)
                 } else {
-                    Log.e(TAG, "URL extraction failed for task $taskId", e)
-                    val msg = e.message ?: "Failed to extract audio from URL."
-                    emitProgress(taskId, 0.0, "error", message = msg)
-                    replyError(result, "EXTRACTION_FAILED", msg, taskId)
+                    val details = formatThrowable(e)
+                    Log.e(TAG, "URL extraction failed for task $taskId: $details", e)
+                    emitProgress(taskId, 0.0, "error", message = details)
+                    replyError(result, "EXTRACTION_FAILED", details, taskId)
                 }
             } finally {
                 activeJobs.remove(taskId)
@@ -244,17 +262,18 @@ class DarkEtherExtractorEngine(
                 emitProgress(taskId, 0.0, "error", message = "Extraction cancelled")
                 replyError(result, "CANCELLED", "Extraction cancelled", taskId)
             } catch (e: FileNotFoundExtractorException) {
-                emitProgress(taskId, 0.0, "error", message = e.message)
-                replyError(result, "FILE_NOT_FOUND", e.message ?: "Input video not found", taskId)
+                val details = formatThrowable(e)
+                emitProgress(taskId, 0.0, "error", message = details)
+                replyError(result, "FILE_NOT_FOUND", details, taskId)
             } catch (e: Throwable) {
                 if (cancelledTasks.contains(taskId)) {
                     emitProgress(taskId, 0.0, "error", message = "Extraction cancelled")
                     replyError(result, "CANCELLED", "Extraction cancelled", taskId)
                 } else {
-                    Log.e(TAG, "Local video extraction failed for task $taskId", e)
-                    val msg = e.message ?: "Failed to extract audio from local video."
-                    emitProgress(taskId, 0.0, "error", message = msg)
-                    replyError(result, "EXTRACTION_FAILED", msg, taskId)
+                    val details = formatThrowable(e)
+                    Log.e(TAG, "Local video extraction failed for task $taskId: $details", e)
+                    emitProgress(taskId, 0.0, "error", message = details)
+                    replyError(result, "EXTRACTION_FAILED", details, taskId)
                 }
             } finally {
                 activeLocalProcesses.remove(taskId)
@@ -278,14 +297,62 @@ class DarkEtherExtractorEngine(
         }
     }
 
+    /**
+     * Initializes both `youtubedl-android` and bundled `FFmpeg`.
+     *
+     * Any failure resets the failed component's flag cleanly inside [initMutex]
+     * so subsequent retries never stall or inherit corrupted state.
+     */
     private suspend fun initEngineInternal(): Boolean = withContext(Dispatchers.IO) {
-        if (isInitialized) return@withContext true
+        if (isYoutubeDlInitialized && isFfmpegInitialized) return@withContext true
         initMutex.withLock {
-            if (isInitialized) return@withLock true
-            YoutubeDL.getInstance().init(appContext)
-            FFmpeg.getInstance().init(appContext)
-            isInitialized = true
+            if (!isYoutubeDlInitialized) {
+                try {
+                    YoutubeDL.getInstance().init(appContext)
+                    isYoutubeDlInitialized = true
+                } catch (e: Throwable) {
+                    isYoutubeDlInitialized = false
+                    throw IllegalStateException(
+                        "YoutubeDL init failed (${formatThrowable(e)})",
+                        e,
+                    )
+                }
+            }
+            if (!isFfmpegInitialized) {
+                try {
+                    FFmpeg.getInstance().init(appContext)
+                    isFfmpegInitialized = true
+                } catch (e: Throwable) {
+                    isFfmpegInitialized = false
+                    throw IllegalStateException(
+                        "FFmpeg init failed (${formatThrowable(e)})",
+                        e,
+                    )
+                }
+            }
             true
+        }
+    }
+
+    /**
+     * Initializes only the bundled FFmpeg runtime for local transcoding fallback
+     * without requiring Python/`YoutubeDL` to initialize first.
+     */
+    private suspend fun initFfmpegInternal(): Boolean = withContext(Dispatchers.IO) {
+        if (isFfmpegInitialized) return@withContext true
+        initMutex.withLock {
+            if (isFfmpegInitialized) return@withLock true
+            try {
+                FFmpeg.getInstance().init(appContext)
+                isFfmpegInitialized = true
+                true
+            } catch (e: Throwable) {
+                isFfmpegInitialized = false
+                throw IllegalStateException(
+                    "FFmpeg init failed (${formatThrowable(e)})",
+                    e,
+                )
+            }
         }
     }
 
@@ -302,7 +369,7 @@ class DarkEtherExtractorEngine(
                 else -> STATUS_ERROR
             }
         } catch (e: Throwable) {
-            Log.e(TAG, "yt-dlp update failed", e)
+            Log.e(TAG, "yt-dlp update failed: ${formatThrowable(e)}", e)
             STATUS_ERROR
         }
     }
@@ -314,6 +381,14 @@ class DarkEtherExtractorEngine(
         format: String,
         platform: String,
     ): Map<String, Any?> = withContext(Dispatchers.IO) {
+        // Emit immediate feedback before blocking on engine init or network metadata fetch.
+        emitProgress(
+            taskId = taskId,
+            progress = 0.05,
+            stage = "fetching",
+            message = "Preparando motor extractor y obteniendo metadatos...",
+        )
+
         initEngineInternal()
         checkNotCancelled(taskId)
 
@@ -323,55 +398,33 @@ class DarkEtherExtractorEngine(
 
         emitProgress(
             taskId = taskId,
-            progress = 0.05,
+            progress = 0.07,
             stage = "fetching",
-            message = "Fetching stream metadata",
+            message = "Consultando enlace ${if (platform == "tiktok") "TikTok" else "YouTube"}...",
         )
 
-        val request = YoutubeDLRequest(url).apply {
-            addOption("-x")
-            addOption("--audio-format", format)
-            addOption("--audio-quality", "0")
-            addOption("-f", "bestaudio/best")
-            addOption("--write-thumbnail")
-            addOption("--convert-thumbnails", "jpg")
-            addOption("--write-info-json")
-            addOption("--no-playlist")
-            addOption("--no-mtime")
-            addOption("-o", outputTemplate)
-        }
+        // Primary attempt requests thumbnail download without yt-dlp's brittle
+        // --convert-thumbnails step; we normalize WebP/PNG -> JPG natively via BitmapFactory.
+        val primaryRequest = buildYtDlpRequest(
+            url = url,
+            format = format,
+            outputTemplate = outputTemplate,
+            includeThumbnail = true,
+        )
 
-        var lastProgressEmitMs = 0L
-        var lastStage = "fetching"
-
+        var primaryError: Throwable? = null
         try {
-            YoutubeDL.getInstance().execute(request, taskId) { progress, etaInSeconds, line ->
-                if (cancelledTasks.contains(taskId)) return@execute
-
-                val now = System.currentTimeMillis()
-                val stage = inferYtDlpStage(line, progress, lastStage)
-                val normalizedProgress = when {
-                    stage == "converting" -> 0.90
-                    progress >= 0f -> ((progress.toDouble() / 100.0).coerceIn(0.0, 1.0) * 0.85) + 0.05
-                    else -> 0.08
-                }
-
-                val stageChanged = stage != lastStage
-                if (stageChanged || now - lastProgressEmitMs >= 150L) {
-                    lastStage = stage
-                    lastProgressEmitMs = now
-                    emitProgress(
-                        taskId = taskId,
-                        progress = normalizedProgress.coerceIn(0.0, 0.99),
-                        stage = stage,
-                        etaSeconds = if (etaInSeconds >= 0L) etaInSeconds.toInt() else null,
-                        message = line.takeIf { it.isNotBlank() }?.take(160),
-                    )
-                }
-            }
+            executeYtDlpRequest(taskId, primaryRequest)
         } catch (e: Throwable) {
-            cleanupPrefixedFiles(outDir, safePrefix)
-            throw e
+            primaryError = e
+            if (cancelledTasks.contains(taskId) || isCancellationMessage(e.message)) {
+                cleanupPrefixedFiles(outDir, safePrefix)
+                throw TaskCancelledException()
+            }
+            Log.w(
+                TAG,
+                "Primary yt-dlp extraction threw (${formatThrowable(e)}); checking partial outputs/fallback",
+            )
         }
 
         if (cancelledTasks.contains(taskId)) {
@@ -379,21 +432,59 @@ class DarkEtherExtractorEngine(
             throw TaskCancelledException()
         }
 
+        // Fault-tolerant thumbnail handling: if audio was already generated despite a
+        // thumbnail error, keep it. Otherwise retry once cleanly without thumbnail flags.
+        var audioFile = findExtractedAudioFile(outDir, safePrefix, format)
+        if (audioFile == null && primaryError != null) {
+            cleanupPrefixedFiles(outDir, safePrefix)
+            emitProgress(
+                taskId = taskId,
+                progress = 0.08,
+                stage = "fetching",
+                message = "Reintentando extracción de audio (sin miniatura)...",
+            )
+            val fallbackRequest = buildYtDlpRequest(
+                url = url,
+                format = format,
+                outputTemplate = outputTemplate,
+                includeThumbnail = false,
+            )
+            try {
+                executeYtDlpRequest(taskId, fallbackRequest)
+            } catch (fallbackError: Throwable) {
+                cleanupPrefixedFiles(outDir, safePrefix)
+                throw IllegalStateException(
+                    "No se pudo extraer audio desde URL: ${formatThrowable(fallbackError)}",
+                    fallbackError,
+                )
+            }
+            audioFile = findExtractedAudioFile(outDir, safePrefix, format)
+        }
+
+        if (cancelledTasks.contains(taskId)) {
+            cleanupPrefixedFiles(outDir, safePrefix)
+            throw TaskCancelledException()
+        }
+
+        val finalAudioFile = audioFile
+            ?: throw IllegalStateException(
+                "yt-dlp finalizó sin generar archivo de audio válido." +
+                    (primaryError?.let { " Detalle: ${formatThrowable(it)}" } ?: ""),
+            )
+
         val infoJsonFile = File(outDir, "$safePrefix.info.json")
         val metadata = parseInfoJson(infoJsonFile)
         if (infoJsonFile.exists()) {
             infoJsonFile.delete()
         }
 
-        val audioFile = findExtractedAudioFile(outDir, safePrefix, format)
-            ?: throw IllegalStateException("Audio file was not generated by yt-dlp.")
-
-        val artworkFile = findExtractedArtworkFile(outDir, safePrefix)
-        val probeMetadata = readMediaMetadata(audioFile)
+        val rawArtworkFile = findExtractedArtworkFile(outDir, safePrefix)
+        val artworkFile = rawArtworkFile?.let { normalizeArtworkToJpg(it, File(outDir, "$safePrefix.jpg")) }
+        val probeMetadata = readMediaMetadata(finalAudioFile)
 
         val resolvedTitle = metadata.title
             .ifBlank { probeMetadata.title }
-            .ifBlank { audioFile.nameWithoutExtension }
+            .ifBlank { cleanFilenameTitle(finalAudioFile.nameWithoutExtension) }
         val resolvedArtist = metadata.artist.ifBlank { probeMetadata.artist }
         val resolvedDurationMs = if (metadata.durationMs > 0L) {
             metadata.durationMs
@@ -406,11 +497,11 @@ class DarkEtherExtractorEngine(
             progress = 1.0,
             stage = "done",
             etaSeconds = 0,
-            message = "Extraction complete",
+            message = "Extracción completada",
         )
 
         mapOf(
-            "filePath" to audioFile.absolutePath,
+            "filePath" to finalAudioFile.absolutePath,
             "title" to resolvedTitle,
             "artist" to resolvedArtist,
             "durationMs" to resolvedDurationMs,
@@ -420,13 +511,72 @@ class DarkEtherExtractorEngine(
         )
     }
 
+    private fun buildYtDlpRequest(
+        url: String,
+        format: String,
+        outputTemplate: String,
+        includeThumbnail: Boolean,
+    ): YoutubeDLRequest {
+        return YoutubeDLRequest(url).apply {
+            addOption("-x")
+            addOption("--audio-format", format)
+            addOption("--audio-quality", "0")
+            addOption("-f", "bestaudio/best")
+            addOption("--socket-timeout", SOCKET_TIMEOUT_SECONDS)
+            addOption("--retries", NETWORK_RETRIES)
+            addOption("--fragment-retries", NETWORK_RETRIES)
+            addOption("--no-playlist")
+            addOption("--no-mtime")
+            addOption("--write-info-json")
+            if (includeThumbnail) {
+                addOption("--write-thumbnail")
+            }
+            addOption("-o", outputTemplate)
+        }
+    }
+
+    private fun executeYtDlpRequest(taskId: String, request: YoutubeDLRequest) {
+        var lastProgressEmitMs = 0L
+        var lastStage = "fetching"
+
+        YoutubeDL.getInstance().execute(request, taskId) { progress, etaInSeconds, line ->
+            if (cancelledTasks.contains(taskId)) return@execute
+
+            val now = System.currentTimeMillis()
+            val stage = inferYtDlpStage(line, progress, lastStage)
+            val normalizedProgress = when {
+                stage == "converting" -> 0.90
+                progress >= 0f -> ((progress.toDouble() / 100.0).coerceIn(0.0, 1.0) * 0.85) + 0.05
+                else -> 0.08
+            }
+
+            val stageChanged = stage != lastStage
+            if (stageChanged || now - lastProgressEmitMs >= 150L) {
+                lastStage = stage
+                lastProgressEmitMs = now
+                emitProgress(
+                    taskId = taskId,
+                    progress = normalizedProgress.coerceIn(0.05, 0.99),
+                    stage = stage,
+                    etaSeconds = if (etaInSeconds >= 0L) etaInSeconds.toInt() else null,
+                    message = line.takeIf { it.isNotBlank() }?.take(160),
+                )
+            }
+        }
+    }
+
     private suspend fun extractFromLocalVideoInternal(
         taskId: String,
         inputPath: String,
         outputDir: String,
         format: String,
     ): Map<String, Any?> = withContext(Dispatchers.IO) {
-        initEngineInternal()
+        emitProgress(
+            taskId = taskId,
+            progress = 0.05,
+            stage = "fetching",
+            message = "Analizando video local...",
+        )
         checkNotCancelled(taskId)
 
         val inputFile = File(inputPath)
@@ -439,49 +589,45 @@ class DarkEtherExtractorEngine(
         val outputAudioFile = File(outDir, "$safePrefix.$format")
         val outputArtworkFile = File(outDir, "$safePrefix.jpg")
 
-        emitProgress(
-            taskId = taskId,
-            progress = 0.05,
-            stage = "fetching",
-            message = "Analyzing local video",
-        )
-
         val sourceMetadata = readMediaMetadata(inputFile)
-        val detectedAudioMime = detectFirstAudioMimeType(inputFile)
-        val ffmpegRuntime = resolveFfmpegRuntime()
-            ?: throw IllegalStateException("Embedded FFmpeg binary not found after initialization.")
+        val audioTrackInfo = detectAudioTrackInfo(inputFile)
+        val detectedAudioMime = audioTrackInfo?.mimeType
 
-        val canStreamCopy = (format == "m4a" && detectedAudioMime == "audio/mp4a-latm") ||
-            (format == "opus" && detectedAudioMime == "audio/opus")
+        var extractedSuccessfully = false
 
-        emitProgress(
-            taskId = taskId,
-            progress = 0.12,
-            stage = "converting",
-            message = if (canStreamCopy) "Extracting audio stream" else "Converting audio via FFmpeg",
-        )
-
-        var exitCode = runFfmpegExtraction(
-            taskId = taskId,
-            ffmpegRuntime = ffmpegRuntime,
-            inputFile = inputFile,
-            outputFile = outputAudioFile,
-            format = format,
-            streamCopy = canStreamCopy,
-            totalDurationMs = sourceMetadata.durationMs,
-        )
-
-        if (exitCode != 0 && canStreamCopy && !cancelledTasks.contains(taskId)) {
-            if (outputAudioFile.exists()) outputAudioFile.delete()
-            exitCode = runFfmpegExtraction(
+        // Fast infallible native path: MP4/MOV containing AAC audio -> M4A via Android
+        // MediaExtractor + MediaMuxer (< 1s, zero external binary dependency).
+        if (format == "m4a" &&
+            audioTrackInfo != null &&
+            detectedAudioMime == "audio/mp4a-latm"
+        ) {
+            emitProgress(
                 taskId = taskId,
-                ffmpegRuntime = ffmpegRuntime,
-                inputFile = inputFile,
-                outputFile = outputAudioFile,
-                format = format,
-                streamCopy = false,
-                totalDurationMs = sourceMetadata.durationMs,
+                progress = 0.15,
+                stage = "converting",
+                message = "Extrayendo pista AAC (modo rápido nativo)...",
             )
+            try {
+                extractAacWithMediaMuxer(
+                    taskId = taskId,
+                    inputFile = inputFile,
+                    outputFile = outputAudioFile,
+                    trackInfo = audioTrackInfo,
+                    fallbackDurationMs = sourceMetadata.durationMs,
+                )
+                extractedSuccessfully = outputAudioFile.exists() && outputAudioFile.length() > 0L
+            } catch (e: TaskCancelledException) {
+                cleanupPrefixedFiles(outDir, safePrefix)
+                throw e
+            } catch (e: Throwable) {
+                Log.w(
+                    TAG,
+                    "Native MediaMuxer AAC extraction fell back to FFmpeg: ${formatThrowable(e)}",
+                )
+                if (outputAudioFile.exists()) {
+                    outputAudioFile.delete()
+                }
+            }
         }
 
         if (cancelledTasks.contains(taskId)) {
@@ -489,9 +635,64 @@ class DarkEtherExtractorEngine(
             throw TaskCancelledException()
         }
 
-        if (exitCode != 0 || !outputAudioFile.exists() || outputAudioFile.length() == 0L) {
-            cleanupPrefixedFiles(outDir, safePrefix)
-            throw IllegalStateException("FFmpeg exited with code $exitCode while extracting audio.")
+        // FFmpeg path for non-AAC audio codecs, MP3/Opus/WAV/FLAC formats, or MediaMuxer fallback.
+        if (!extractedSuccessfully) {
+            initFfmpegInternal()
+            val ffmpegRuntime = resolveFfmpegRuntime()
+                ?: throw IllegalStateException(
+                    "Embedded FFmpeg binary not found or not executable after initialization " +
+                        "(nativeLibraryDir=${appContext.applicationInfo.nativeLibraryDir}).",
+                )
+
+            val canStreamCopy = (format == "m4a" && detectedAudioMime == "audio/mp4a-latm") ||
+                (format == "opus" && detectedAudioMime == "audio/opus")
+
+            emitProgress(
+                taskId = taskId,
+                progress = 0.15,
+                stage = "converting",
+                message = if (canStreamCopy) {
+                    "Copiando pista de audio con FFmpeg..."
+                } else {
+                    "Convirtiendo audio a ${format.uppercase(Locale.ROOT)} con FFmpeg..."
+                },
+            )
+
+            var ffmpegResult = runFfmpegExtraction(
+                taskId = taskId,
+                ffmpegRuntime = ffmpegRuntime,
+                inputFile = inputFile,
+                outputFile = outputAudioFile,
+                format = format,
+                streamCopy = canStreamCopy,
+                totalDurationMs = sourceMetadata.durationMs,
+            )
+
+            if (ffmpegResult.exitCode != 0 && canStreamCopy && !cancelledTasks.contains(taskId)) {
+                if (outputAudioFile.exists()) outputAudioFile.delete()
+                ffmpegResult = runFfmpegExtraction(
+                    taskId = taskId,
+                    ffmpegRuntime = ffmpegRuntime,
+                    inputFile = inputFile,
+                    outputFile = outputAudioFile,
+                    format = format,
+                    streamCopy = false,
+                    totalDurationMs = sourceMetadata.durationMs,
+                )
+            }
+
+            if (cancelledTasks.contains(taskId)) {
+                cleanupPrefixedFiles(outDir, safePrefix)
+                throw TaskCancelledException()
+            }
+
+            if (ffmpegResult.exitCode != 0 || !outputAudioFile.exists() || outputAudioFile.length() == 0L) {
+                cleanupPrefixedFiles(outDir, safePrefix)
+                val tail = ffmpegResult.errorTail.ifBlank { "no stderr captured" }
+                throw IllegalStateException(
+                    "FFmpeg exited with code ${ffmpegResult.exitCode} while extracting audio: $tail",
+                )
+            }
         }
 
         val savedArtwork = extractVideoThumbnail(inputFile, outputArtworkFile)
@@ -512,7 +713,7 @@ class DarkEtherExtractorEngine(
             progress = 1.0,
             stage = "done",
             etaSeconds = 0,
-            message = "Audio extracted",
+            message = "Audio extraído correctamente",
         )
 
         mapOf(
@@ -526,6 +727,126 @@ class DarkEtherExtractorEngine(
         )
     }
 
+    /**
+     * Remuxes an AAC audio track directly from a local MP4/MOV container into an
+     * M4A file using Android's native [MediaExtractor] and [MediaMuxer].
+     */
+    private fun extractAacWithMediaMuxer(
+        taskId: String,
+        inputFile: File,
+        outputFile: File,
+        trackInfo: AudioTrackInfo,
+        fallbackDurationMs: Long,
+    ) {
+        if (outputFile.exists()) {
+            outputFile.delete()
+        }
+
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+
+        try {
+            extractor.setDataSource(inputFile.absolutePath)
+            extractor.selectTrack(trackInfo.trackIndex)
+            val audioFormat = extractor.getTrackFormat(trackInfo.trackIndex)
+
+            val maxInputSize = if (audioFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                audioFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
+            } else {
+                MIN_MUXER_BUFFER_BYTES
+            }.coerceAtLeast(MIN_MUXER_BUFFER_BYTES)
+
+            val buffer = ByteBuffer.allocate(maxInputSize)
+            val bufferInfo = MediaCodec.BufferInfo()
+
+            muxer = MediaMuxer(
+                outputFile.absolutePath,
+                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
+            )
+            val dstTrackIndex = muxer.addTrack(audioFormat)
+            muxer.start()
+            muxerStarted = true
+
+            val totalDurationUs = when {
+                trackInfo.durationUs > 0L -> trackInfo.durationUs
+                fallbackDurationMs > 0L -> fallbackDurationMs * 1000L
+                else -> 0L
+            }
+
+            var lastPtsUs = 0L
+            var lastEmitMs = 0L
+
+            while (true) {
+                checkNotCancelled(taskId)
+
+                buffer.clear()
+                val sampleSize = extractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) {
+                    break
+                }
+
+                val rawSampleTimeUs = extractor.sampleTime
+                val presentationTimeUs = if (rawSampleTimeUs >= 0L) {
+                    rawSampleTimeUs.coerceAtLeast(lastPtsUs)
+                } else {
+                    lastPtsUs
+                }
+                lastPtsUs = presentationTimeUs
+
+                var muxFlags = 0
+                val sampleFlags = extractor.sampleFlags
+                if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                    muxFlags = muxFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+                }
+
+                bufferInfo.offset = 0
+                bufferInfo.size = sampleSize
+                bufferInfo.presentationTimeUs = presentationTimeUs
+                bufferInfo.flags = muxFlags
+
+                muxer.writeSampleData(dstTrackIndex, buffer, bufferInfo)
+
+                if (totalDurationUs > 0L) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastEmitMs >= 100L) {
+                        lastEmitMs = now
+                        val ratio = (presentationTimeUs.toDouble() / totalDurationUs.toDouble())
+                            .coerceIn(0.0, 0.99)
+                        emitProgress(
+                            taskId = taskId,
+                            progress = (0.15 + ratio * 0.80).coerceIn(0.15, 0.95),
+                            stage = "converting",
+                            message = "Extrayendo pista AAC...",
+                        )
+                    }
+                }
+
+                if (!extractor.advance()) {
+                    break
+                }
+            }
+        } finally {
+            try {
+                if (muxerStarted) {
+                    muxer?.stop()
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "MediaMuxer stop warning: ${formatThrowable(e)}")
+            }
+            try {
+                muxer?.release()
+            } catch (_: Throwable) {
+                // Ignore release error.
+            }
+            try {
+                extractor.release()
+            } catch (_: Throwable) {
+                // Ignore release error.
+            }
+        }
+    }
+
     private fun runFfmpegExtraction(
         taskId: String,
         ffmpegRuntime: FfmpegRuntime,
@@ -534,7 +855,7 @@ class DarkEtherExtractorEngine(
         format: String,
         streamCopy: Boolean,
         totalDurationMs: Long,
-    ): Int {
+    ): FfmpegExecutionResult {
         val command = mutableListOf(
             ffmpegRuntime.binary.absolutePath,
             "-y",
@@ -574,6 +895,7 @@ class DarkEtherExtractorEngine(
 
         val startWallTimeMs = System.currentTimeMillis()
         var lastEmitMs = 0L
+        val tailLines = ArrayDeque<String>(12)
 
         try {
             BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
@@ -583,6 +905,13 @@ class DarkEtherExtractorEngine(
                         process.destroyForcibly()
                         break
                     }
+                    val trimmedLine = line.trim()
+                    if (trimmedLine.isNotEmpty()) {
+                        if (tailLines.size >= 10) {
+                            tailLines.removeFirst()
+                        }
+                        tailLines.addLast(trimmedLine)
+                    }
                     if (totalDurationMs > 0L) {
                         val currentMs = parseFfmpegTimeMs(line)
                         if (currentMs != null) {
@@ -590,7 +919,7 @@ class DarkEtherExtractorEngine(
                             if (now - lastEmitMs >= 150L) {
                                 lastEmitMs = now
                                 val ratio = (currentMs.toDouble() / totalDurationMs.toDouble()).coerceIn(0.0, 0.99)
-                                val mappedProgress = 0.12 + (ratio * 0.85)
+                                val mappedProgress = 0.15 + (ratio * 0.82)
                                 val elapsedSec = ((now - startWallTimeMs) / 1000.0).coerceAtLeast(0.1)
                                 val etaSeconds = if (ratio > 0.02) {
                                     ((elapsedSec / ratio) - elapsedSec).toInt().coerceAtLeast(0)
@@ -599,10 +928,10 @@ class DarkEtherExtractorEngine(
                                 }
                                 emitProgress(
                                     taskId = taskId,
-                                    progress = mappedProgress.coerceIn(0.12, 0.98),
+                                    progress = mappedProgress.coerceIn(0.15, 0.98),
                                     stage = "converting",
                                     etaSeconds = etaSeconds,
-                                    message = "Extracting audio track",
+                                    message = "Extrayendo pista de audio...",
                                 )
                             }
                         }
@@ -610,7 +939,11 @@ class DarkEtherExtractorEngine(
                     line = reader.readLine()
                 }
             }
-            return process.waitFor()
+            val code = process.waitFor()
+            return FfmpegExecutionResult(
+                exitCode = code,
+                errorTail = tailLines.joinToString(" | ").take(320),
+            )
         } finally {
             activeLocalProcesses.remove(taskId)
         }
@@ -625,13 +958,13 @@ class DarkEtherExtractorEngine(
             cancelled = true
         }
 
-        if (isInitialized) {
+        if (isYoutubeDlInitialized) {
             try {
                 if (YoutubeDL.getInstance().destroyProcessById(taskId)) {
                     cancelled = true
                 }
             } catch (e: Throwable) {
-                Log.w(TAG, "destroyProcessById failed for $taskId", e)
+                Log.w(TAG, "destroyProcessById failed for $taskId: ${formatThrowable(e)}")
             }
         }
 
@@ -649,16 +982,19 @@ class DarkEtherExtractorEngine(
         val filesBase = File(appContext.filesDir, "youtubedl-android")
 
         val candidates = listOf(
-            // Primary executable in youtubedl-android 0.18.1 (Android 10+ W^X compliant).
+            // Primary W^X-compliant executable in youtubedl-android 0.18.1 (Android 10+).
             File(nativeLibDir, "libffmpeg.so"),
             File(noBackupBase, "packages/ffmpeg/usr/bin/ffmpeg"),
             File(filesBase, "packages/ffmpeg/usr/bin/ffmpeg"),
         )
 
-        val binary = candidates.firstOrNull { it.exists() && it.isFile } ?: return null
-        if (!binary.canExecute()) {
-            binary.setExecutable(true)
-        }
+        val binary = candidates.firstOrNull { candidate ->
+            if (!candidate.exists() || !candidate.isFile) return@firstOrNull false
+            if (!candidate.canExecute()) {
+                candidate.setExecutable(true, false)
+            }
+            candidate.canExecute()
+        } ?: return null
 
         val libDirs = buildList {
             val noBackupFfmpegLib = File(noBackupBase, "packages/ffmpeg/usr/lib")
@@ -667,6 +1003,8 @@ class DarkEtherExtractorEngine(
             if (noBackupPythonLib.exists()) add(noBackupPythonLib.absolutePath)
             val filesFfmpegLib = File(filesBase, "packages/ffmpeg/usr/lib")
             if (filesFfmpegLib.exists()) add(filesFfmpegLib.absolutePath)
+            val filesPythonLib = File(filesBase, "packages/python/usr/lib")
+            if (filesPythonLib.exists()) add(filesPythonLib.absolutePath)
             if (!nativeLibDir.isNullOrBlank()) add(nativeLibDir)
             System.getenv("LD_LIBRARY_PATH")?.takeIf { it.isNotBlank() }?.let { add(it) }
         }.distinct()
@@ -677,7 +1015,7 @@ class DarkEtherExtractorEngine(
         )
     }
 
-    private fun detectFirstAudioMimeType(file: File): String? {
+    private fun detectAudioTrackInfo(file: File): AudioTrackInfo? {
         val extractor = MediaExtractor()
         return try {
             extractor.setDataSource(file.absolutePath)
@@ -685,7 +1023,16 @@ class DarkEtherExtractorEngine(
                 val trackFormat = extractor.getTrackFormat(index)
                 val mime = trackFormat.getString(MediaFormat.KEY_MIME)
                 if (mime != null && mime.startsWith("audio/")) {
-                    return mime.lowercase(Locale.ROOT)
+                    val durationUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                        trackFormat.getLong(MediaFormat.KEY_DURATION)
+                    } else {
+                        0L
+                    }
+                    return AudioTrackInfo(
+                        trackIndex = index,
+                        mimeType = mime.lowercase(Locale.ROOT),
+                        durationUs = durationUs.coerceAtLeast(0L),
+                    )
                 }
             }
             null
@@ -697,6 +1044,39 @@ class DarkEtherExtractorEngine(
             } catch (_: Throwable) {
                 // Ignore release errors.
             }
+        }
+    }
+
+    /**
+     * Converts downloaded WebP/PNG thumbnails into a standard JPEG natively via
+     * [BitmapFactory], avoiding fragile FFmpeg thumbnail post-processing failures.
+     */
+    private fun normalizeArtworkToJpg(sourceFile: File, targetJpgFile: File): File? {
+        if (!sourceFile.exists() || sourceFile.length() == 0L) return null
+        val ext = sourceFile.extension.lowercase(Locale.ROOT)
+        if (ext == "jpg" || ext == "jpeg") {
+            return sourceFile
+        }
+        return try {
+            val bitmap = BitmapFactory.decodeFile(sourceFile.absolutePath) ?: return sourceFile
+            try {
+                FileOutputStream(targetJpgFile).use { stream ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 88, stream)
+                }
+                if (targetJpgFile.exists() && targetJpgFile.length() > 0L) {
+                    if (sourceFile.absolutePath != targetJpgFile.absolutePath) {
+                        sourceFile.delete()
+                    }
+                    targetJpgFile
+                } else {
+                    sourceFile
+                }
+            } finally {
+                bitmap.recycle()
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Thumbnail conversion skipped: ${formatThrowable(e)}")
+            sourceFile
         }
     }
 
@@ -786,7 +1166,7 @@ class DarkEtherExtractorEngine(
                 durationMs = durationMs,
             )
         } catch (e: Throwable) {
-            Log.w(TAG, "Unable to parse yt-dlp info.json", e)
+            Log.w(TAG, "Unable to parse yt-dlp info.json: ${formatThrowable(e)}")
             MediaProbeMetadata()
         }
     }
@@ -890,6 +1270,30 @@ class DarkEtherExtractorEngine(
         return ((hours * 3600L + minutes * 60L + seconds) * 1000L) + millis
     }
 
+    private fun formatThrowable(e: Throwable): String = buildString {
+        val typeName = e::class.java.simpleName.ifBlank { e::class.java.name }
+        append(typeName)
+        val message = e.message?.trim()
+        if (!message.isNullOrEmpty()) {
+            append(": ")
+            append(message)
+        }
+        var cause = e.cause
+        var depth = 0
+        while (cause != null && depth < 3) {
+            val causeType = cause::class.java.simpleName.ifBlank { cause::class.java.name }
+            val causeMsg = cause.message?.trim()
+            append(" | cause=")
+            append(causeType)
+            if (!causeMsg.isNullOrEmpty()) {
+                append(": ")
+                append(causeMsg)
+            }
+            cause = cause.cause
+            depth++
+        }
+    }
+
     private fun isCancellationMessage(message: String?): Boolean {
         val lower = message?.lowercase(Locale.ROOT) ?: return false
         return lower.contains("cancel") ||
@@ -942,6 +1346,17 @@ class DarkEtherExtractorEngine(
     private data class FfmpegRuntime(
         val binary: File,
         val ldLibraryPath: String,
+    )
+
+    private data class FfmpegExecutionResult(
+        val exitCode: Int,
+        val errorTail: String,
+    )
+
+    private data class AudioTrackInfo(
+        val trackIndex: Int,
+        val mimeType: String,
+        val durationUs: Long,
     )
 
     private data class MediaProbeMetadata(
