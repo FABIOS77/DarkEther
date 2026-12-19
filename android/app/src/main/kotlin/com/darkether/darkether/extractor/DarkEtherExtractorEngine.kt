@@ -359,17 +359,41 @@ class DarkEtherExtractorEngine(
     private suspend fun updateYtDlpInternal(): String = withContext(Dispatchers.IO) {
         try {
             initEngineInternal()
-            val status = YoutubeDL.getInstance().updateYoutubeDL(
+        } catch (e: Throwable) {
+            Log.e(TAG, "yt-dlp update aborted because engine init failed: ${formatThrowable(e)}", e)
+            return@withContext STATUS_ERROR
+        }
+
+        try {
+            val stableStatus = YoutubeDL.getInstance().updateYoutubeDL(
                 appContext,
                 YoutubeDL.UpdateChannel.STABLE,
             )
-            when (status) {
+            when (stableStatus) {
+                YoutubeDL.UpdateStatus.DONE -> return@withContext STATUS_UPDATED
+                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> return@withContext STATUS_ALREADY_UP_TO_DATE
+                else -> Log.w(TAG, "yt-dlp STABLE channel returned unexpected status: $stableStatus")
+            }
+        } catch (stableError: Throwable) {
+            Log.e(TAG, "yt-dlp STABLE update failed: ${formatThrowable(stableError)}", stableError)
+        }
+
+        // Fallback to NIGHTLY channel if STABLE failed (e.g., GitHub asset mismatch).
+        try {
+            val nightlyStatus = YoutubeDL.getInstance().updateYoutubeDL(
+                appContext,
+                YoutubeDL.UpdateChannel.NIGHTLY,
+            )
+            when (nightlyStatus) {
                 YoutubeDL.UpdateStatus.DONE -> STATUS_UPDATED
                 YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> STATUS_ALREADY_UP_TO_DATE
-                else -> STATUS_ERROR
+                else -> {
+                    Log.w(TAG, "yt-dlp NIGHTLY channel returned unexpected status: $nightlyStatus")
+                    STATUS_ERROR
+                }
             }
-        } catch (e: Throwable) {
-            Log.e(TAG, "yt-dlp update failed: ${formatThrowable(e)}", e)
+        } catch (nightlyError: Throwable) {
+            Log.e(TAG, "yt-dlp NIGHTLY update failed: ${formatThrowable(nightlyError)}", nightlyError)
             STATUS_ERROR
         }
     }

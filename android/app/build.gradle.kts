@@ -22,8 +22,8 @@ android {
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.darkether.darkether"
-        // Minimum SDK 24 required by youtubedl-android + FFmpeg native runtime.
-        minSdk = 24
+        // Minimum SDK 26 required by io.github.d4viddf:hyperisland_kit:0.4.5 and standard for HyperOS devices.
+        minSdk = 26
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
@@ -54,6 +54,7 @@ android {
 dependencies {
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
+    implementation("io.github.d4viddf:hyperisland_kit:0.4.5")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }
 

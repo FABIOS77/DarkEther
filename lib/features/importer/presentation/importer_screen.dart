@@ -651,7 +651,7 @@ class _ExtractionQueueCard extends StatelessWidget {
   }
 }
 
-class _ImportTaskRow extends StatelessWidget {
+class _ImportTaskRow extends StatefulWidget {
   const _ImportTaskRow({
     required this.task,
     required this.compact,
@@ -663,6 +663,13 @@ class _ImportTaskRow extends StatelessWidget {
   final bool compact;
   final VoidCallback? onCancel;
   final VoidCallback? onPlay;
+
+  @override
+  State<_ImportTaskRow> createState() => _ImportTaskRowState();
+}
+
+class _ImportTaskRowState extends State<_ImportTaskRow> {
+  bool _errorExpanded = false;
 
   String _stageLabel(ImportTaskStatus status) {
     return switch (status) {
@@ -677,13 +684,30 @@ class _ImportTaskRow extends StatelessWidget {
     };
   }
 
+  Future<void> _copyError(String errorText) async {
+    await Clipboard.setData(ClipboardData(text: errorText));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Detalle del error copiado al portapapeles.'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final task = widget.task;
+    final compact = widget.compact;
     final colors = context.darkEtherColors;
     final textTheme = Theme.of(context).textTheme;
     final errorColor = Theme.of(context).colorScheme.error;
     final percent = (task.progress * 100).round();
     final isCompleted = task.status == ImportTaskStatus.completed;
+    final isFailed = task.status == ImportTaskStatus.failed;
+    final errorDetail = task.errorMessage?.trim();
+    final hasExpandableError =
+        isFailed && errorDetail != null && errorDetail.isNotEmpty;
 
     final accent = switch (task.status) {
       ImportTaskStatus.completed => colors.etherGlow,
@@ -699,7 +723,7 @@ class _ImportTaskRow extends StatelessWidget {
         color: colors.surfaceDark,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(
-          color: task.status == ImportTaskStatus.failed
+          color: isFailed
               ? errorColor.withValues(alpha: 0.6)
               : isCompleted
                   ? colors.primaryViolet.withValues(alpha: 0.55)
@@ -718,6 +742,13 @@ class _ImportTaskRow extends StatelessWidget {
                   color: colors.etherGlow,
                 ),
                 const SizedBox(width: 6),
+              ] else if (isFailed) ...<Widget>[
+                Icon(
+                  Icons.error_outline_rounded,
+                  size: 16,
+                  color: errorColor,
+                ),
+                const SizedBox(width: 6),
               ],
               Expanded(
                 child: Text(
@@ -727,12 +758,12 @@ class _ImportTaskRow extends StatelessWidget {
                   style: textTheme.titleSmall,
                 ),
               ),
-              if (onPlay != null)
+              if (widget.onPlay != null)
                 Padding(
                   padding: const EdgeInsets.only(left: 8),
                   child: FilledButton.tonalIcon(
                     key: Key('importer_play_${task.taskId}'),
-                    onPressed: onPlay,
+                    onPressed: widget.onPlay,
                     style: FilledButton.styleFrom(
                       visualDensity: VisualDensity.compact,
                       padding: EdgeInsets.symmetric(
@@ -744,7 +775,7 @@ class _ImportTaskRow extends StatelessWidget {
                     label: Text(compact ? 'Play' : 'Reproducir'),
                   ),
                 )
-              else if (onCancel != null)
+              else if (widget.onCancel != null)
                 IconButton(
                   tooltip: 'Cancelar extracción',
                   constraints: const BoxConstraints(
@@ -757,20 +788,38 @@ class _ImportTaskRow extends StatelessWidget {
                     size: 19,
                     color: colors.textSecondary,
                   ),
-                  onPressed: onCancel,
+                  onPressed: widget.onCancel,
                 ),
             ],
           ),
           const SizedBox(height: 4),
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               Expanded(
-                child: Text(
-                  task.errorMessage ?? task.message ?? _stageLabel(task.status),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: textTheme.bodySmall?.copyWith(color: accent),
-                ),
+                child: hasExpandableError
+                    ? InkWell(
+                        key: Key('importer_error_toggle_${task.taskId}'),
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: () =>
+                            setState(() => _errorExpanded = !_errorExpanded),
+                        child: Text(
+                          errorDetail,
+                          maxLines: _errorExpanded ? null : 2,
+                          overflow: _errorExpanded
+                              ? TextOverflow.visible
+                              : TextOverflow.ellipsis,
+                          style: textTheme.bodySmall?.copyWith(color: accent),
+                        ),
+                      )
+                    : Text(
+                        task.errorMessage ??
+                            task.message ??
+                            _stageLabel(task.status),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: textTheme.bodySmall?.copyWith(color: accent),
+                      ),
               ),
               const SizedBox(width: 8),
               Text(
@@ -781,6 +830,81 @@ class _ImportTaskRow extends StatelessWidget {
               ),
             ],
           ),
+          if (hasExpandableError) ...<Widget>[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                TextButton.icon(
+                  key: Key('importer_error_expand_btn_${task.taskId}'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () =>
+                      setState(() => _errorExpanded = !_errorExpanded),
+                  icon: Icon(
+                    _errorExpanded
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    size: 16,
+                    color: colors.etherGlow,
+                  ),
+                  label: Text(
+                    _errorExpanded ? 'Ocultar detalle' : 'Ver error completo',
+                    style: textTheme.labelSmall?.copyWith(
+                      color: colors.etherGlow,
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  key: Key('importer_error_copy_btn_${task.taskId}'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () => _copyError(errorDetail),
+                  icon: Icon(
+                    Icons.copy_rounded,
+                    size: 14,
+                    color: colors.textSecondary,
+                  ),
+                  label: Text(
+                    'Copiar',
+                    style: textTheme.labelSmall?.copyWith(
+                      color: colors.textSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (_errorExpanded)
+              Container(
+                key: Key('importer_error_full_${task.taskId}'),
+                width: double.infinity,
+                margin: const EdgeInsets.only(top: 4),
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: colors.obsidianBg,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: errorColor.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: SelectableText(
+                  errorDetail,
+                  style: textTheme.bodySmall?.copyWith(
+                    color: colors.textPrimary,
+                    fontFamily: 'monospace',
+                    fontSize: 11,
+                  ),
+                ),
+              ),
+          ],
           const SizedBox(height: 6),
           ClipRRect(
             borderRadius: BorderRadius.circular(6),
