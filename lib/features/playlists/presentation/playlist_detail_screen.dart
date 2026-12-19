@@ -7,6 +7,7 @@ import 'package:darkether/app/di.dart';
 import 'package:darkether/core/models/playlist.dart';
 import 'package:darkether/core/models/track.dart';
 import 'package:darkether/core/theme/dark_ether_theme.dart';
+import 'package:darkether/features/library/presentation/track_editor_sheet.dart';
 import 'package:darkether/features/player/application/player_providers.dart';
 import 'package:darkether/features/playlists/application/playlist_providers.dart';
 import 'package:darkether/features/playlists/presentation/playlist_editor_sheet.dart';
@@ -208,26 +209,48 @@ class PlaylistDetailScreen extends ConsumerWidget {
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                          IconButton(
-                            tooltip: 'Quitar de la playlist',
-                            constraints: const BoxConstraints(
-                              minWidth: 36,
-                              minHeight: 36,
-                            ),
-                            padding: EdgeInsets.zero,
+                          PopupMenuButton<String>(
                             icon: Icon(
-                              Icons.remove_circle_outline_rounded,
-                              size: 19,
+                              Icons.more_vert_rounded,
+                              size: 18,
                               color: colors.textSecondary,
                             ),
-                            onPressed: () {
-                              ref
-                                  .read(
-                                    playlistTracksProvider(activePlaylist.id)
-                                        .notifier,
-                                  )
-                                  .removeTrack(track.id);
+                            onSelected: (action) {
+                              if (action == 'edit') {
+                                TrackEditorSheet.show(context, track: track);
+                              } else if (action == 'remove') {
+                                ref
+                                    .read(
+                                      playlistTracksProvider(activePlaylist.id)
+                                          .notifier,
+                                    )
+                                    .removeTrack(track.id);
+                              }
                             },
+                            itemBuilder: (context) =>
+                                const <PopupMenuEntry<String>>[
+                              PopupMenuItem<String>(
+                                value: 'edit',
+                                child: ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: Icon(Icons.edit_outlined, size: 18),
+                                  title: Text('Editar pista y carátula'),
+                                ),
+                              ),
+                              PopupMenuItem<String>(
+                                value: 'remove',
+                                child: ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: Icon(
+                                    Icons.remove_circle_outline_rounded,
+                                    size: 18,
+                                  ),
+                                  title: Text('Quitar de la playlist'),
+                                ),
+                              ),
+                            ],
                           ),
                           ReorderableDragStartListener(
                             index: index,

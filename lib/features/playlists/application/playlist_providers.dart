@@ -9,6 +9,7 @@ import 'package:uuid/uuid.dart';
 import 'package:darkether/app/di.dart';
 import 'package:darkether/core/models/playlist.dart';
 import 'package:darkether/core/models/track.dart';
+import 'package:darkether/features/backup/application/backup_providers.dart';
 import 'package:darkether/features/playlists/data/sqlite_playlist_repository.dart';
 import 'package:darkether/features/playlists/domain/playlist_repository.dart';
 
@@ -304,6 +305,7 @@ class PlaylistsNotifier extends AsyncNotifier<List<Playlist>> {
     await repo.upsertPlaylist(playlist);
     state = AsyncData<List<Playlist>>(await repo.getAllPlaylists());
     ref.invalidate(playlistTrackCountsProvider);
+    ref.invalidate(backupStorageMetricsProvider);
     return playlist;
   }
 
@@ -338,15 +340,17 @@ class PlaylistsNotifier extends AsyncNotifier<List<Playlist>> {
 
     await repo.upsertPlaylist(updated);
     state = AsyncData<List<Playlist>>(await repo.getAllPlaylists());
+    ref.invalidate(backupStorageMetricsProvider);
     return updated;
   }
 
-  /// Deletes a playlist and its track join entries.
+  /// Deletes a playlist, its track join entries, and its cover if unreferenced.
   Future<void> deletePlaylist(String playlistId) async {
     final repo = ref.read(playlistRepositoryProvider);
     await repo.deletePlaylist(playlistId);
     state = AsyncData<List<Playlist>>(await repo.getAllPlaylists());
     ref.invalidate(playlistTrackCountsProvider);
+    ref.invalidate(backupStorageMetricsProvider);
   }
 }
 

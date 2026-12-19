@@ -376,6 +376,63 @@ class DarkEtherDatabase {
     return sqflite.Sqflite.firstIntValue(result) ?? 0;
   }
 
+  /// Collects every active POSIX relative media path referenced by `tracks`
+  /// (`relative_audio_path`, `relative_artwork_path`) and `playlists`
+  /// (`relative_cover_path`).
+  Future<Set<String>> getAllReferencedRelativeMediaPaths() async {
+    final db = await open();
+    final referenced = <String>{};
+
+    final trackRows = await db.rawQuery(
+      'SELECT relative_audio_path, relative_artwork_path FROM $tracksTable',
+    );
+    for (final row in trackRows) {
+      final audioPath = (row['relative_audio_path'] as String?)?.trim();
+      if (audioPath != null && audioPath.isNotEmpty) {
+        referenced.add(audioPath);
+      }
+      final artPath = (row['relative_artwork_path'] as String?)?.trim();
+      if (artPath != null && artPath.isNotEmpty) {
+        referenced.add(artPath);
+      }
+    }
+
+    final playlistRows = await db.rawQuery(
+      'SELECT relative_cover_path FROM $playlistsTable '
+      'WHERE relative_cover_path IS NOT NULL',
+    );
+    for (final row in playlistRows) {
+      final coverPath = (row['relative_cover_path'] as String?)?.trim();
+      if (coverPath != null && coverPath.isNotEmpty) {
+        referenced.add(coverPath);
+      }
+    }
+
+    return referenced;
+  }
+
+  /// Returns `true` if any row in `tracks` or `playlists` still references
+  /// [relativePath] (audio, artwork, or playlist cover).
+  Future<bool> isRelativeMediaPathReferenced(String relativePath) async {
+    final normalized = relativePath.trim();
+    if (normalized.isEmpty) return false;
+
+    final db = await open();
+    final trackHit = await db.rawQuery(
+      'SELECT 1 FROM $tracksTable '
+      'WHERE relative_audio_path = ? OR relative_artwork_path = ? LIMIT 1',
+      <Object?>[normalized, normalized],
+    );
+    if (trackHit.isNotEmpty) return true;
+
+    final playlistHit = await db.rawQuery(
+      'SELECT 1 FROM $playlistsTable '
+      'WHERE relative_cover_path = ? LIMIT 1',
+      <Object?>[normalized],
+    );
+    return playlistHit.isNotEmpty;
+  }
+
   /// Exports a consistent, standalone SQLite snapshot to [destinationPath]
   /// using SQLite's atomic `VACUUM INTO` statement.
   Future<File> exportSnapshotTo(String destinationPath) async {

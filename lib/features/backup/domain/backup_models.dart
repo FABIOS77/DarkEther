@@ -2,6 +2,9 @@ import 'package:flutter/foundation.dart';
 
 import 'package:darkether/core/contracts/backup_service.dart';
 
+export 'package:darkether/core/storage/media_file_garbage_collector.dart'
+    show OrphanCleanupResult;
+
 /// Error categories raised during `.darkether` backup export, inspection, or restore.
 enum BackupErrorCode {
   archiveNotFound,

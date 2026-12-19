@@ -6,6 +6,7 @@ import 'package:darkether/core/models/track.dart';
 import 'package:darkether/core/theme/dark_ether_theme.dart';
 import 'package:darkether/features/library/application/library_providers.dart';
 import 'package:darkether/features/library/domain/library_filter.dart';
+import 'package:darkether/features/library/presentation/track_editor_sheet.dart';
 import 'package:darkether/features/player/application/player_providers.dart';
 import 'package:darkether/features/playlists/application/playlist_providers.dart';
 import 'package:darkether/shared/widgets/dark_ether_branding.dart';
@@ -142,62 +143,8 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     );
   }
 
-  Future<void> _showEditTagsDialog(Track track) async {
-    final categoryController = TextEditingController(text: track.category);
-    final genreController = TextEditingController(text: track.genre);
-
-    try {
-      final saved = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Etiquetas de pista'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                TextField(
-                  controller: categoryController,
-                  decoration: const InputDecoration(
-                    labelText: 'Categoría',
-                    hintText: 'Ej. Gym, Focus, Noche',
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: genreController,
-                  decoration: const InputDecoration(
-                    labelText: 'Estilo / Género',
-                    hintText: 'Ej. Synthwave, Phonk, Lo-Fi',
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('Cancelar'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Guardar'),
-            ),
-          ],
-        ),
-      );
-
-      if (saved == true) {
-        await ref.read(libraryTracksProvider.notifier).updateTrack(
-              track.copyWith(
-                category: categoryController.text.trim(),
-                genre: genreController.text.trim(),
-              ),
-            );
-      }
-    } finally {
-      categoryController.dispose();
-      genreController.dispose();
-    }
+  Future<void> _showEditTrackSheet(Track track) async {
+    await TrackEditorSheet.show(context, track: track);
   }
 
   @override
@@ -491,8 +438,8 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                             onSelected: (action) {
                               if (action == 'playlist') {
                                 _showAddToPlaylistSheet(track);
-                              } else if (action == 'tags') {
-                                _showEditTagsDialog(track);
+                              } else if (action == 'edit') {
+                                _showEditTrackSheet(track);
                               } else if (action == 'delete') {
                                 ref
                                     .read(libraryTracksProvider.notifier)
@@ -514,12 +461,12 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                                 ),
                               ),
                               PopupMenuItem<String>(
-                                value: 'tags',
+                                value: 'edit',
                                 child: ListTile(
                                   dense: true,
                                   contentPadding: EdgeInsets.zero,
-                                  leading: Icon(Icons.label_outline, size: 18),
-                                  title: Text('Editar categoría/estilo'),
+                                  leading: Icon(Icons.edit_outlined, size: 18),
+                                  title: Text('Editar pista y carátula'),
                                 ),
                               ),
                               PopupMenuItem<String>(

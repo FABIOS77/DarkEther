@@ -77,6 +77,8 @@ abstract interface class AudioPlayerBackend {
 
   Future<void> moveAudioSource(int currentIndex, int newIndex);
 
+  Future<void> removeAudioSourceAt(int index);
+
   Future<void> play();
 
   Future<void> pause();
@@ -174,6 +176,11 @@ class JustAudioPlayerBackend implements AudioPlayerBackend {
   @override
   Future<void> moveAudioSource(int currentIndex, int newIndex) async {
     await _player.moveAudioSource(currentIndex, newIndex);
+  }
+
+  @override
+  Future<void> removeAudioSourceAt(int index) async {
+    await _player.removeAudioSourceAt(index);
   }
 
   @override

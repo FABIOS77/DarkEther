@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:darkether/core/database/dark_ether_database.dart';
 import 'package:darkether/core/models/playlist.dart';
 import 'package:darkether/core/models/track.dart';
+import 'package:darkether/core/storage/media_file_garbage_collector.dart';
 import 'package:darkether/core/storage/media_path_resolver.dart';
 import 'package:darkether/features/playlists/domain/playlist_repository.dart';
 
@@ -81,11 +82,31 @@ class SqlitePlaylistRepository implements PlaylistRepository {
       where: 'id = ?',
       whereArgs: <Object?>[playlist.id],
     );
+
+    final previousCover = existing.relativeCoverPath?.trim();
+    if (previousCover != null &&
+        previousCover.isNotEmpty &&
+        previousCover != normalizedCoverPath) {
+      final gc = MediaFileGarbageCollector(
+        database: _database,
+        pathResolver: _pathResolver,
+      );
+      await gc.deleteIfUnreferenced(previousCover);
+    }
   }
 
   @override
   Future<void> deletePlaylist(String id) async {
+    final existing = await _database.getPlaylistById(id);
     await _database.deletePlaylist(id);
+
+    if (existing != null) {
+      final gc = MediaFileGarbageCollector(
+        database: _database,
+        pathResolver: _pathResolver,
+      );
+      await gc.deleteIfUnreferenced(existing.relativeCoverPath);
+    }
   }
 
   @override

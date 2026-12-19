@@ -10,6 +10,7 @@ import 'package:sqflite/sqflite.dart' as sqflite;
 
 import 'package:darkether/core/contracts/backup_service.dart';
 import 'package:darkether/core/database/dark_ether_database.dart';
+import 'package:darkether/core/storage/media_file_garbage_collector.dart';
 import 'package:darkether/core/storage/media_path_resolver.dart';
 import 'package:darkether/features/backup/data/backup_isolate_worker.dart';
 import 'package:darkether/features/backup/domain/backup_models.dart';
@@ -138,6 +139,10 @@ class DarkEtherBackupService implements BackupService {
 
       await _mediaPathResolver.ensureDirectories();
       await _database.open();
+
+      // Purge any unreferenced residual audio/artwork files before packaging so
+      // exported `.darkether` archives never carry previously deleted media.
+      await purgeOrphanedMediaFiles();
 
       _emitProgress(
         BackupProgress(
@@ -573,6 +578,18 @@ class DarkEtherBackupService implements BackupService {
     } finally {
       await _safeDeleteDirectory(workspaceDir);
     }
+  }
+
+  /// Scans `darkether_media/audio/` and `darkether_media/artwork/` and deletes
+  /// all files not referenced by any `tracks` or `playlists` row in SQLite.
+  Future<OrphanCleanupResult> purgeOrphanedMediaFiles() async {
+    await _mediaPathResolver.ensureDirectories();
+    await _database.open();
+    final gc = MediaFileGarbageCollector(
+      database: _database,
+      pathResolver: _mediaPathResolver,
+    );
+    return gc.purgeOrphanedMediaFiles();
   }
 
   /// Calculates occupied disk storage (audio, artwork, SQLite) and reads last

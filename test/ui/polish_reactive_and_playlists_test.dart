@@ -103,17 +103,17 @@ void main() {
       );
       expect(realHigh, greaterThan(realLow));
 
-      // Pending/empty envelope fallback remains calm and unhurried (0.14..0.34).
+      // Pending/empty envelope fallback remains gently alive (0.22..0.52).
       final serene = EtherReactiveArtworkFrame.computeEnergyAt(
         envelope: const <double>[],
         position: const Duration(milliseconds: 4250),
         duration: const Duration(minutes: 3),
         phase: 0.35,
       );
-      expect(serene, inInclusiveRange(0.14, 0.34));
+      expect(serene, inInclusiveRange(0.22, 0.52));
     });
 
-    test('smoothEnergy applies faster attack (0.16) than silky slow release (0.05) and calm rotation period',
+    test('smoothEnergy applies musical attack (0.24) / smooth release (0.08) and fluid rotation (7.2s->3.6s)',
         () {
       final afterAttack = EtherReactiveArtworkFrame.smoothEnergy(
         current: 0.0,
@@ -125,38 +125,41 @@ void main() {
         target: 0.0,
         dtSeconds: 1.0 / 60.0,
       );
-      expect(afterAttack, closeTo(0.16, 0.002));
-      expect(1.0 - afterRelease, closeTo(0.05, 0.002));
+      expect(afterAttack, closeTo(0.24, 0.002));
+      expect(1.0 - afterRelease, closeTo(0.08, 0.002));
       expect(afterAttack, greaterThan(1.0 - afterRelease));
+      expect(EtherReactiveArtworkFrameState.haloBlurStyle, BlurStyle.outer);
 
-      // Serene rotation period (~11s calm/pending -> ~6.5s high sustained).
+      // Fluid rotation period: 7.2s calm/pending -> 3.6s high sustained energy.
       expect(
         EtherReactiveArtworkFrame.rotationPeriodSeconds(
           sustainedEnergy: 0.9,
           hasEnvelope: false,
         ),
-        closeTo(11.0, 0.001),
+        closeTo(7.2, 0.001),
       );
       expect(
         EtherReactiveArtworkFrame.rotationPeriodSeconds(
           sustainedEnergy: 0.0,
           hasEnvelope: true,
         ),
-        closeTo(11.0, 0.001),
+        closeTo(7.2, 0.001),
       );
       expect(
         EtherReactiveArtworkFrame.rotationPeriodSeconds(
           sustainedEnergy: 1.0,
           hasEnvelope: true,
         ),
-        closeTo(6.5, 0.001),
+        closeTo(3.6, 0.001),
       );
     });
 
-    testWidgets('clips child artwork with concentric anti-aliased ClipRRect and smooths energy over frames',
+    testWidgets('clips child artwork with concentric anti-aliased ClipRRect, outerGlowSpace and smooths energy',
         (tester) async {
       final frameKey = GlobalKey<EtherReactiveArtworkFrameState>();
       const outerRadius = 20.0;
+      final expectedGlowSpace =
+          EtherReactiveArtworkFrame.outerGlowSpaceFor(compact: false);
       final expectedInset = EtherReactiveArtworkFrame.computeInset(
         EtherReactiveArtworkFrame.maxBorderWidth(compact: false),
       );
@@ -176,7 +179,7 @@ void main() {
                 dominantColor: DarkEtherPalette.primaryViolet,
                 position: const Duration(seconds: 50),
                 duration: const Duration(seconds: 100),
-                envelope: List<double>.filled(240, 1.0),
+                envelope: List<double>.filled(120, 1.0),
                 borderRadius: outerRadius,
                 child: const SizedBox(width: 140, height: 140),
               ),
@@ -184,6 +187,13 @@ void main() {
           ),
         ),
       );
+
+      final glowPadding = tester.widget<Padding>(
+        find.byKey(const Key('ether_reactive_artwork_glow_space')),
+      );
+      expect(glowPadding.padding, EdgeInsets.all(expectedGlowSpace));
+      expect(expectedGlowSpace, 8.0);
+      expect(EtherReactiveArtworkFrame.outerGlowSpaceFor(compact: true), 3.0);
 
       final paddingWidget = tester.widget<Padding>(
         find.byKey(const Key('ether_reactive_artwork_padding')),
@@ -200,16 +210,16 @@ void main() {
       await tester.pump(const Duration(milliseconds: 16));
       await tester.pump(const Duration(milliseconds: 16));
       final energyEarly = frameKey.currentState!.smoothedEnergy;
-      expect(energyEarly, greaterThan(0.05));
-      expect(energyEarly, lessThan(0.50));
+      expect(energyEarly, greaterThan(0.10));
+      expect(energyEarly, lessThan(0.65));
 
-      // Pump additional frames -> energy climbs gradually while rotation stays slow.
+      // Pump additional frames -> energy climbs gradually while rotation advances smoothly.
       for (var i = 0; i < 12; i++) {
         await tester.pump(const Duration(milliseconds: 16));
       }
       expect(frameKey.currentState!.smoothedEnergy, greaterThan(energyEarly));
       expect(frameKey.currentState!.rotationRadians, greaterThan(0.0));
-      expect(frameKey.currentState!.rotationRadians, lessThan(0.35));
+      expect(frameKey.currentState!.rotationRadians, lessThan(0.50));
     });
   });
 

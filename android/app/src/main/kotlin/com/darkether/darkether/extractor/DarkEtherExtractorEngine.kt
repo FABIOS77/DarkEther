@@ -32,9 +32,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.ArrayDeque
@@ -42,6 +45,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -77,15 +81,18 @@ class DarkEtherExtractorEngine(
         private const val MIN_MUXER_BUFFER_BYTES = 256 * 1024
         private const val DOWNLOAD_EMIT_THROTTLE_MS = 120L
 
-        private const val ENVELOPE_MIN_BUCKETS = 160
-        private const val ENVELOPE_MAX_BUCKETS = 640
-        private const val ENVELOPE_SAMPLES_PER_SECOND = 4.0
-        private const val ENVELOPE_TIMEOUT_MS = 2500L
-        private const val ENVELOPE_SOFT_BUDGET_MS = 380L
+        private const val ENVELOPE_MIN_BUCKETS = 96
+        private const val ENVELOPE_MAX_BUCKETS = 140
+        private const val ENVELOPE_SAMPLES_PER_SECOND = 0.75
+        private const val ENVELOPE_TIMEOUT_MS = 2200L
+        private const val ENVELOPE_SOFT_BUDGET_MS = 400L
         private const val ENVELOPE_LOWPASS_CUTOFF_HZ = 200.0
-        private const val ENVELOPE_WINDOW_SECONDS = 0.048
+        private const val ENVELOPE_WINDOW_SECONDS = 0.032
         private const val ENVELOPE_BASS_WEIGHT = 0.72
         private const val ENVELOPE_FULL_WEIGHT = 0.28
+        private const val ENVELOPE_CONTRAST_EXPONENT = 0.85
+        private const val THUMBNAIL_HTTP_TIMEOUT_MS = 8000
+        private const val THUMBNAIL_MAX_BYTES = 5 * 1024 * 1024
 
         private val ALLOWED_FORMATS = setOf("m4a", "mp3", "opus", "wav", "flac")
         private val AUDIO_EXTENSIONS = setOf("m4a", "mp3", "opus", "wav", "flac", "ogg", "aac", "webm")
@@ -773,14 +780,29 @@ class DarkEtherExtractorEngine(
         }
 
         val rawArtworkFile = findExtractedArtworkFile(outDir, safePrefix)
-        val artworkFile = rawArtworkFile?.let {
+        val targetJpg = File(outDir, "$safePrefix.jpg")
+        val artworkFile = if (rawArtworkFile != null) {
             emitProgress(
                 taskId = taskId,
                 progress = 0.96,
                 stage = "converting",
                 message = "Procesando carátula...",
             )
-            normalizeArtworkToJpg(it, File(outDir, "$safePrefix.jpg"))
+            normalizeArtworkToJpg(rawArtworkFile, targetJpg)
+        } else {
+            // Fallback: download thumbnail directly from info.json / VideoInfo URL (8s timeout).
+            val candidateUrls = resolveFallbackThumbnailUrls(url, metadata.thumbnailUrls)
+            if (candidateUrls.isNotEmpty()) {
+                emitProgress(
+                    taskId = taskId,
+                    progress = 0.95,
+                    stage = "converting",
+                    message = "Descargando carátula...",
+                )
+                downloadThumbnailFallback(candidateUrls, targetJpg)
+            } else {
+                null
+            }
         }
         val probeMetadata = readMediaMetadata(audioFile)
 
@@ -1145,14 +1167,16 @@ class DarkEtherExtractorEngine(
     }
 
     /**
-     * Decodes lightweight distributed PCM blocks via Android [MediaExtractor] +
-     * [MediaCodec] (in `Dispatchers.IO`, zero `RECORD_AUDIO` permission) to build
-     * a bass-weighted rhythmic RMS energy curve (~4 samples/sec, `160..640` buckets).
+     * Decodes lightweight distributed PCM blocks (`96..140` windows, 1–2 frames
+     * per window, `< 400ms` typical) via Android [MediaExtractor] + [MediaCodec]
+     * in `Dispatchers.IO` (zero `RECORD_AUDIO` permission) to build a bass-weighted
+     * rhythmic RMS energy curve.
      *
      * Applies a 1-pole low-pass filter (~200 Hz) to emphasize kick/bass pulses,
-     * normalizes across P15..P95 percentiles, smooths with `[0.2, 0.6, 0.2]`, and
-     * enforces a strict 2.5s timeout ceiling (returning `emptyList()` on error or
-     * timeout so Flutter gracefully uses its serene breathing fallback).
+     * normalizes across P10..P95 with contrast shaping (`pow(v, 0.85)`), and
+     * smooths with `[0.2, 0.6, 0.2]`. If `MediaCodec` fails or exceeds the time
+     * budget on an exotic format, falls back immediately to a fast `MediaExtractor`
+     * frame-size envelope before ever returning `emptyList()`.
      */
     private suspend fun analyzeAudioEnvelopeInternal(
         filePath: String,
@@ -1168,6 +1192,7 @@ class DarkEtherExtractorEngine(
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         var codecStarted = false
+        var fallbackBuckets = requestedBuckets?.coerceIn(64, ENVELOPE_MAX_BUCKETS) ?: 112
 
         try {
             extractor.setDataSource(file.absolutePath)
@@ -1202,7 +1227,7 @@ class DarkEtherExtractorEngine(
                 }
             }
             if (durationUs <= 0L) {
-                return@withContext emptyList()
+                return@withContext analyzePacketSizeEnvelopeFallback(file, fallbackBuckets)
             }
 
             val durationSec = durationUs.toDouble() / 1_000_000.0
@@ -1214,6 +1239,7 @@ class DarkEtherExtractorEngine(
             } else {
                 adaptiveBuckets
             }
+            fallbackBuckets = bucketCount
 
             extractor.selectTrack(audioTrackIndex)
 
@@ -1247,7 +1273,7 @@ class DarkEtherExtractorEngine(
                 }
                 val rawBuffer = ByteBuffer.allocate(rawBufferSize)
                 val alpha = computeLowPassAlpha(sampleRate)
-                val targetWindowFrames = (sampleRate * ENVELOPE_WINDOW_SECONDS).toInt().coerceAtLeast(512)
+                val targetWindowFrames = (sampleRate * ENVELOPE_WINDOW_SECONDS).toInt().coerceAtLeast(384)
 
                 var bucketStep = 1
                 var probesDone = 0
@@ -1262,8 +1288,8 @@ class DarkEtherExtractorEngine(
                         val elapsedMs = (nowMs - startMs).coerceAtLeast(1L)
                         val remainingProbes = ((bucketCount - bucketIdx).toDouble() / bucketStep.toDouble())
                         val projectedMs = elapsedMs + ((elapsedMs.toDouble() / probesDone.toDouble()) * remainingProbes)
-                        if (projectedMs > ENVELOPE_SOFT_BUDGET_MS * 2.2 && bucketStep < 4) {
-                            bucketStep = (bucketStep + 1).coerceAtMost(4)
+                        if (projectedMs > ENVELOPE_SOFT_BUDGET_MS * 2.5 && bucketStep < 3) {
+                            bucketStep = (bucketStep + 1).coerceAtMost(3)
                         }
                     }
 
@@ -1274,7 +1300,7 @@ class DarkEtherExtractorEngine(
                     accumulator.reset()
 
                     var chunks = 0
-                    while (chunks < 4 && accumulator.frameCount < targetWindowFrames) {
+                    while (chunks < 2 && accumulator.frameCount < targetWindowFrames) {
                         rawBuffer.clear()
                         val readBytes = extractor.readSampleData(rawBuffer, 0)
                         if (readBytes <= 0) break
@@ -1291,7 +1317,7 @@ class DarkEtherExtractorEngine(
                         if (!extractor.advance()) break
                     }
 
-                    if (accumulator.frameCount >= 64) {
+                    if (accumulator.frameCount >= 48) {
                         rawBuckets[bucketIdx] = accumulator.weightedRms()
                         populatedMask[bucketIdx] = true
                         populatedCount += 1
@@ -1307,7 +1333,7 @@ class DarkEtherExtractorEngine(
 
                 val bufferInfo = MediaCodec.BufferInfo()
                 var alpha = computeLowPassAlpha(sampleRate)
-                var targetWindowFrames = (sampleRate * ENVELOPE_WINDOW_SECONDS).toInt().coerceAtLeast(512)
+                var targetWindowFrames = (sampleRate * ENVELOPE_WINDOW_SECONDS).toInt().coerceAtLeast(384)
 
                 var bucketStep = 1
                 var probesDone = 0
@@ -1322,8 +1348,8 @@ class DarkEtherExtractorEngine(
                         val elapsedMs = (nowMs - startMs).coerceAtLeast(1L)
                         val remainingProbes = ((bucketCount - bucketIdx).toDouble() / bucketStep.toDouble())
                         val projectedMs = elapsedMs + ((elapsedMs.toDouble() / probesDone.toDouble()) * remainingProbes)
-                        if (projectedMs > ENVELOPE_SOFT_BUDGET_MS * 2.2 && bucketStep < 4) {
-                            bucketStep = (bucketStep + 1).coerceAtMost(4)
+                        if (projectedMs > ENVELOPE_SOFT_BUDGET_MS * 2.5 && bucketStep < 3) {
+                            bucketStep = (bucketStep + 1).coerceAtMost(3)
                         }
                     }
 
@@ -1336,16 +1362,18 @@ class DarkEtherExtractorEngine(
 
                     var inputEos = false
                     var inputsQueued = 0
+                    var decodedBuffers = 0
                     var iterations = 0
                     var reachedOutputEos = false
 
-                    while (iterations < 16 &&
+                    while (iterations < 10 &&
+                        decodedBuffers < 2 &&
                         accumulator.frameCount < targetWindowFrames &&
                         !reachedOutputEos &&
                         SystemClock.elapsedRealtime() < hardDeadlineMs
                     ) {
-                        if (!inputEos && inputsQueued < 6) {
-                            val inIdx = codec.dequeueInputBuffer(2_000L)
+                        if (!inputEos && inputsQueued < 4) {
+                            val inIdx = codec.dequeueInputBuffer(1_500L)
                             if (inIdx >= 0) {
                                 val inputBuffer = codec.getInputBuffer(inIdx)
                                 if (inputBuffer != null) {
@@ -1371,11 +1399,12 @@ class DarkEtherExtractorEngine(
                         }
 
                         var drainSteps = 0
-                        while (drainSteps < 6 &&
+                        while (drainSteps < 4 &&
+                            decodedBuffers < 2 &&
                             accumulator.frameCount < targetWindowFrames &&
                             SystemClock.elapsedRealtime() < hardDeadlineMs
                         ) {
-                            val outIdx = codec.dequeueOutputBuffer(bufferInfo, 3_500L)
+                            val outIdx = codec.dequeueOutputBuffer(bufferInfo, 2_500L)
                             when {
                                 outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
                                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -1386,7 +1415,7 @@ class DarkEtherExtractorEngine(
                                         alpha = computeLowPassAlpha(sampleRate)
                                         targetWindowFrames = (sampleRate * ENVELOPE_WINDOW_SECONDS)
                                             .toInt()
-                                            .coerceAtLeast(512)
+                                            .coerceAtLeast(384)
                                     }
                                     if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                                         channelCount = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
@@ -1409,6 +1438,7 @@ class DarkEtherExtractorEngine(
                                                 alpha = alpha,
                                                 state = accumulator,
                                             )
+                                            decodedBuffers += 1
                                         }
                                     } finally {
                                         codec.releaseOutputBuffer(outIdx, false)
@@ -1425,7 +1455,7 @@ class DarkEtherExtractorEngine(
                         iterations += 1
                     }
 
-                    if (accumulator.frameCount >= 64) {
+                    if (accumulator.frameCount >= 48) {
                         rawBuckets[bucketIdx] = accumulator.weightedRms()
                         populatedMask[bucketIdx] = true
                         populatedCount += 1
@@ -1436,35 +1466,22 @@ class DarkEtherExtractorEngine(
                 }
             }
 
-            if ((timedOut && populatedCount < (bucketCount / 4)) || populatedCount < 8) {
-                return@withContext emptyList()
+            if ((timedOut && populatedCount < (bucketCount / 3)) || populatedCount < 8) {
+                return@withContext analyzePacketSizeEnvelopeFallback(file, bucketCount)
             }
 
             // Linearly interpolate any skipped or unpopulated buckets between nearest neighbors.
             interpolateUnpopulatedBuckets(rawBuckets, populatedMask)
 
-            val sorted = rawBuckets.sortedArray()
-            val p15 = sorted[((bucketCount - 1) * 0.15).roundToInt().coerceIn(0, bucketCount - 1)]
-            val p95 = sorted[((bucketCount - 1) * 0.95).roundToInt().coerceIn(0, bucketCount - 1)]
-            val span = p95 - p15
-            if (p95 <= 1e-5 || span <= 1e-6) {
-                return@withContext emptyList()
-            }
-
-            val normalized = DoubleArray(bucketCount) { i ->
-                ((rawBuckets[i] - p15) / span).coerceIn(0.0, 1.0)
-            }
-
-            // Moving average smoothing pass [0.2, 0.6, 0.2] for organic rhythmic swells.
-            List(bucketCount) { i ->
-                val prev = normalized[(i - 1).coerceAtLeast(0)]
-                val curr = normalized[i]
-                val next = normalized[(i + 1).coerceAtMost(bucketCount - 1)]
-                ((prev * 0.2) + (curr * 0.6) + (next * 0.2)).coerceIn(0.0, 1.0)
+            val shaped = normalizeAndShapeEnvelope(rawBuckets)
+            if (shaped.isNotEmpty()) {
+                shaped
+            } else {
+                analyzePacketSizeEnvelopeFallback(file, bucketCount)
             }
         } catch (e: Throwable) {
-            Log.w(TAG, "PCM audio envelope analysis skipped: ${formatThrowable(e)}")
-            emptyList()
+            Log.w(TAG, "PCM audio envelope fell back to packet scan: ${formatThrowable(e)}")
+            analyzePacketSizeEnvelopeFallback(file, fallbackBuckets)
         } finally {
             try {
                 if (codecStarted) {
@@ -1482,6 +1499,140 @@ class DarkEtherExtractorEngine(
                 extractor.release()
             } catch (_: Throwable) {
                 // Ignore extractor release errors.
+            }
+        }
+    }
+
+    /**
+     * Normalizes raw bucket energy across P10..P95, applies contrast shaping
+     * (`pow(v, 0.85)`), and runs a `[0.2, 0.6, 0.2]` smoothing pass so beats
+     * stand out cleanly above calm passages.
+     */
+    private fun normalizeAndShapeEnvelope(rawBuckets: DoubleArray): List<Double> {
+        val bucketCount = rawBuckets.size
+        if (bucketCount < 8) return emptyList()
+
+        val sorted = rawBuckets.sortedArray()
+        val p10 = sorted[((bucketCount - 1) * 0.10).roundToInt().coerceIn(0, bucketCount - 1)]
+        val p95 = sorted[((bucketCount - 1) * 0.95).roundToInt().coerceIn(0, bucketCount - 1)]
+        val span = p95 - p10
+        if (p95 <= 1e-5 || span <= 1e-6) {
+            return emptyList()
+        }
+
+        val normalized = DoubleArray(bucketCount) { i ->
+            val linear = ((rawBuckets[i] - p10) / span).coerceIn(0.0, 1.0)
+            linear.pow(ENVELOPE_CONTRAST_EXPONENT).coerceIn(0.0, 1.0)
+        }
+
+        return List(bucketCount) { i ->
+            val prev = normalized[(i - 1).coerceAtLeast(0)]
+            val curr = normalized[i]
+            val next = normalized[(i + 1).coerceAtMost(bucketCount - 1)]
+            ((prev * 0.2) + (curr * 0.6) + (next * 0.2)).coerceIn(0.0, 1.0)
+        }
+    }
+
+    /**
+     * Ultra-fast (< 20ms) compressed packet-size envelope fallback used if
+     * `MediaCodec` fails or times out on an unusual local audio format.
+     */
+    private fun analyzePacketSizeEnvelopeFallback(
+        file: File,
+        bucketCount: Int,
+    ): List<Double> {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            var audioTrackIndex = -1
+            var durationUs = 0L
+
+            for (index in 0 until extractor.trackCount) {
+                val trackFormat = extractor.getTrackFormat(index)
+                val mime = trackFormat.getString(MediaFormat.KEY_MIME)
+                if (mime != null && mime.startsWith("audio/")) {
+                    audioTrackIndex = index
+                    if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                        durationUs = trackFormat.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(0L)
+                    }
+                    break
+                }
+            }
+
+            if (audioTrackIndex < 0) return emptyList()
+            extractor.selectTrack(audioTrackIndex)
+
+            val bucketSums = DoubleArray(bucketCount)
+            val bucketCounts = IntArray(bucketCount)
+            var totalSamples = 0
+            val fallbackSizes = if (durationUs <= 0L) ArrayList<Long>(2048) else null
+
+            while (totalSamples < 120_000) {
+                val sampleSize = extractor.sampleSize
+                if (sampleSize < 0) break
+
+                val sampleTimeUs = extractor.sampleTime
+                if (durationUs > 0L && sampleTimeUs >= 0L) {
+                    val idx = ((sampleTimeUs.toDouble() / durationUs.toDouble()) * bucketCount)
+                        .toInt()
+                        .coerceIn(0, bucketCount - 1)
+                    bucketSums[idx] += sampleSize.toDouble()
+                    bucketCounts[idx] += 1
+                } else {
+                    fallbackSizes?.add(sampleSize)
+                }
+
+                totalSamples += 1
+                if (!extractor.advance()) break
+            }
+
+            if (fallbackSizes != null && fallbackSizes.isNotEmpty()) {
+                val total = fallbackSizes.size
+                for (i in 0 until total) {
+                    val idx = ((i.toDouble() / total.toDouble()) * bucketCount)
+                        .toInt()
+                        .coerceIn(0, bucketCount - 1)
+                    bucketSums[idx] += fallbackSizes[i].toDouble()
+                    bucketCounts[idx] += 1
+                }
+            }
+
+            if (totalSamples < 8) return emptyList()
+
+            val raw = DoubleArray(bucketCount)
+            val populated = BooleanArray(bucketCount)
+            var populatedCount = 0
+            for (i in 0 until bucketCount) {
+                if (bucketCounts[i] > 0) {
+                    raw[i] = bucketSums[i] / bucketCounts[i].toDouble()
+                    populated[i] = true
+                    populatedCount += 1
+                }
+            }
+            if (populatedCount < 4) return emptyList()
+
+            interpolateUnpopulatedBuckets(raw, populated)
+
+            val mean = raw.average()
+            if (mean <= 0.0) return emptyList()
+            var varianceSum = 0.0
+            for (v in raw) {
+                val diff = v - mean
+                varianceSum += diff * diff
+            }
+            val coeffVariation = sqrt(varianceSum / bucketCount.toDouble()) / mean
+            if (coeffVariation < 0.015) {
+                return emptyList()
+            }
+
+            normalizeAndShapeEnvelope(raw)
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            try {
+                extractor.release()
+            } catch (_: Throwable) {
+                // Ignore release errors.
             }
         }
     }
@@ -2011,15 +2162,113 @@ class DarkEtherExtractorEngine(
             } else {
                 0L
             }
+
+            val thumbnailUrls = LinkedHashSet<String>()
+            val primaryThumb = json.optString("thumbnail").trim()
+            if (primaryThumb.startsWith("http://") || primaryThumb.startsWith("https://")) {
+                thumbnailUrls.add(primaryThumb)
+            }
+            val thumbsArray = json.optJSONArray("thumbnails")
+            if (thumbsArray != null) {
+                // Reverse order so the last/highest-resolution valid entry is tried first.
+                for (i in (thumbsArray.length() - 1) downTo 0) {
+                    val item = thumbsArray.optJSONObject(i) ?: continue
+                    val candidateUrl = item.optString("url").trim()
+                    if (candidateUrl.startsWith("http://") || candidateUrl.startsWith("https://")) {
+                        thumbnailUrls.add(candidateUrl)
+                        if (thumbnailUrls.size >= 4) break
+                    }
+                }
+            }
+
             MediaProbeMetadata(
                 title = title,
                 artist = artist,
                 durationMs = durationMs,
+                thumbnailUrls = thumbnailUrls.toList(),
             )
         } catch (e: Throwable) {
             Log.w(TAG, "Unable to parse yt-dlp info.json: ${formatThrowable(e)}")
             MediaProbeMetadata()
         }
+    }
+
+    private fun resolveFallbackThumbnailUrls(
+        sourceUrl: String,
+        fromInfoJson: List<String>,
+    ): List<String> {
+        if (fromInfoJson.isNotEmpty()) return fromInfoJson
+        return try {
+            val info = YoutubeDL.getInstance().getInfo(sourceUrl)
+            val urls = LinkedHashSet<String>()
+            val direct = info.thumbnail?.trim().orEmpty()
+            if (direct.startsWith("http://") || direct.startsWith("https://")) {
+                urls.add(direct)
+            }
+            urls.toList()
+        } catch (e: Throwable) {
+            Log.w(TAG, "VideoInfo thumbnail URL fallback skipped: ${formatThrowable(e)}")
+            emptyList()
+        }
+    }
+
+    private fun downloadThumbnailFallback(
+        candidateUrls: List<String>,
+        targetJpgFile: File,
+    ): File? {
+        for (rawUrl in candidateUrls) {
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL(rawUrl).openConnection() as? HttpURLConnection) ?: continue
+                connection.connectTimeout = THUMBNAIL_HTTP_TIMEOUT_MS
+                connection.readTimeout = THUMBNAIL_HTTP_TIMEOUT_MS
+                connection.instanceFollowRedirects = true
+                connection.setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 DarkEther/1.0",
+                )
+                val code = connection.responseCode
+                if (code !in 200..299) continue
+
+                val bytes = connection.inputStream.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > THUMBNAIL_MAX_BYTES) break
+                        out.write(buf, 0, read)
+                    }
+                    out.toByteArray()
+                }
+                if (bytes.isEmpty()) continue
+
+                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                if (bitmap != null) {
+                    try {
+                        FileOutputStream(targetJpgFile).use { stream ->
+                            bitmap.compress(Bitmap.CompressFormat.JPEG, 88, stream)
+                        }
+                        if (targetJpgFile.exists() && targetJpgFile.length() > 0L) {
+                            return targetJpgFile
+                        }
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Thumbnail HTTP fallback failed for $rawUrl: ${formatThrowable(e)}")
+            } finally {
+                try {
+                    connection?.disconnect()
+                } catch (_: Throwable) {
+                    // Ignore disconnect errors.
+                }
+            }
+        }
+        return null
     }
 
     private fun findExtractedAudioFile(outDir: File, prefix: String, expectedFormat: String): File? {
@@ -2202,6 +2451,7 @@ class DarkEtherExtractorEngine(
         val title: String = "",
         val artist: String = "",
         val durationMs: Long = 0L,
+        val thumbnailUrls: List<String> = emptyList(),
     )
 
     private class PcmWindowAccumulator {

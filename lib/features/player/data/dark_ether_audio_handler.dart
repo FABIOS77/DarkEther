@@ -360,6 +360,89 @@ class DarkEtherAudioHandler extends BaseAudioHandler
     _republishCurrentPlaybackState();
   }
 
+  /// Updates metadata/artwork for [updatedTrack] live in the queue and active
+  /// playback session (refreshing `MediaItem`, HyperIsland, and dominant color).
+  Future<void> updateTrackMetadata(Track updatedTrack) async {
+    if (_isDisposed) return;
+    _artworkColorExtractor.evict(updatedTrack.id);
+
+    final result = _queueManager.updateTrack(updatedTrack);
+    if (!result.updatedInQueue) return;
+
+    _publishQueue(_queueManager.activeQueue);
+    if (result.updatedCurrent) {
+      _publishCurrentTrack(
+        _queueManager.currentTrack,
+        recordPlay: false,
+        forceColorRefresh: true,
+      );
+      _syncHyperIsland();
+    }
+  }
+
+  /// Removes [trackId] safely from the active queue, stopping or advancing
+  /// playback first so underlying media files can be deleted cleanly.
+  Future<void> removeTrackFromQueue(String trackId) async {
+    if (_isDisposed) return;
+    _artworkColorExtractor.evict(trackId);
+
+    final removal = _queueManager.removeTrack(trackId);
+    if (!removal.wasInQueue) return;
+
+    final remaining = _queueManager.activeQueue;
+    if (remaining.isEmpty) {
+      await stop();
+      _publishQueue(const <Track>[]);
+      _publishCurrentTrack(null);
+      return;
+    }
+
+    if (removal.wasCurrent) {
+      final wasPlaying = _playerBackend.isPlaying;
+      await _playerBackend.stop();
+      final nextIndex = _queueManager.currentIndex ?? 0;
+      final resolvedSources =
+          remaining.map(_resolveAudioSource).toList(growable: false);
+
+      _isSyncingQueueOrder = true;
+      try {
+        await _playerBackend.setAudioSources(
+          resolvedSources,
+          initialIndex: nextIndex,
+          initialPosition: Duration.zero,
+        );
+        await _playerBackend.setRepeatMode(_repeatMode);
+      } finally {
+        _isSyncingQueueOrder = false;
+      }
+
+      _publishQueue(remaining);
+      _publishCurrentTrack(
+        _queueManager.currentTrack,
+        recordPlay: wasPlaying,
+        forceColorRefresh: true,
+      );
+      if (wasPlaying) {
+        await play();
+      } else {
+        _republishCurrentPlaybackState();
+      }
+      return;
+    }
+
+    final removedIdx = removal.removedActiveIndex;
+    if (removedIdx != null) {
+      _isSyncingQueueOrder = true;
+      try {
+        await _playerBackend.removeAudioSourceAt(removedIdx);
+      } finally {
+        _isSyncingQueueOrder = false;
+      }
+    }
+    _publishQueue(remaining);
+    _republishCurrentPlaybackState();
+  }
+
   // ---------------------------------------------------------------------------
   // BaseAudioHandler overrides (HyperIsland, Lockscreen & Bluetooth AVRCP)
   // ---------------------------------------------------------------------------

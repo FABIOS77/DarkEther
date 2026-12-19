@@ -158,11 +158,7 @@ class DarkEtherHyperIslandBridge(
             val safeArtist = artist.trim().ifEmpty { "DarkEther Audio" }
             val normalizedTrackId = trackId?.trim().orEmpty()
             val normalizedArtwork = artworkPath?.trim().orEmpty()
-            val trackSignature = if (normalizedTrackId.isNotEmpty()) {
-                normalizedTrackId
-            } else {
-                "$safeTitle|$safeArtist|$normalizedArtwork"
-            }
+            val trackSignature = "$normalizedTrackId|$safeTitle|$safeArtist|$normalizedArtwork"
             val currentKey = PostedIslandKey(
                 trackSignature = trackSignature,
                 isPlaying = isPlaying,

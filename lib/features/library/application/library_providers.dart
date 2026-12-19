@@ -4,12 +4,22 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:darkether/app/di.dart';
 import 'package:darkether/core/models/track.dart';
+import 'package:darkether/features/backup/application/backup_providers.dart';
 import 'package:darkether/features/library/data/sqlite_library_repository.dart';
 import 'package:darkether/features/library/domain/library_filter.dart';
+import 'package:darkether/features/playlists/application/playlist_providers.dart';
+
+/// Manual Riverpod 3 provider for gallery track artwork picking.
+final trackArtworkPickerProvider = Provider<TrackArtworkPicker>((ref) {
+  return const FilePickerTrackArtworkAdapter();
+});
 
 /// Manual Riverpod 3 provider for the SQLite-backed [LibraryRepository].
 final libraryRepositoryProvider = Provider<LibraryRepository>((ref) {
-  return SqliteLibraryRepository(ref.watch(darkEtherDatabaseProvider));
+  return SqliteLibraryRepository(
+    ref.watch(darkEtherDatabaseProvider),
+    pathResolver: ref.watch(mediaPathResolverProvider),
+  );
 });
 
 /// Manual Riverpod 3 provider exposing the application version / Shorebird label.
@@ -132,35 +142,93 @@ class LibraryTracksNotifier extends AsyncNotifier<List<Track>> {
   /// Toggles favorite status for [track] with immediate optimistic feedback.
   Future<void> toggleFavorite(Track track) async {
     final nextFavorite = !track.isFavorite;
+    final updatedTrack = track.copyWith(isFavorite: nextFavorite);
     final current = state.asData?.value;
     if (current != null) {
       state = AsyncData<List<Track>>(
         current
-            .map(
-              (item) => item.id == track.id
-                  ? item.copyWith(isFavorite: nextFavorite)
-                  : item,
-            )
+            .map((item) => item.id == track.id ? updatedTrack : item)
             .toList(growable: false),
       );
     }
 
     final repo = ref.read(libraryRepositoryProvider);
     await repo.setTrackFavorite(track.id, isFavorite: nextFavorite);
+
+    try {
+      await ref.read(audioEngineControllerProvider).updateTrackMetadata(updatedTrack);
+    } catch (_) {
+      // Safe fallback in isolated tests where audio engine isn't mounted.
+    }
   }
 
-  /// Updates track metadata (e.g. category, genre, title, artist).
-  Future<void> updateTrack(Track updatedTrack) async {
+  /// Updates track metadata (title, artist, category, genre, artwork) and
+  /// synchronizes the live audio player, playlists, and storage metrics.
+  Future<Track> updateTrack(
+    Track updatedTrack, {
+    String? sourceArtworkFilePath,
+    bool clearArtwork = false,
+  }) async {
     final repo = ref.read(libraryRepositoryProvider);
-    await repo.updateTrack(updatedTrack);
+    String? nextArtworkPath = updatedTrack.relativeArtworkPath;
+
+    if (clearArtwork) {
+      nextArtworkPath = null;
+    } else if (sourceArtworkFilePath != null &&
+        sourceArtworkFilePath.trim().isNotEmpty) {
+      nextArtworkPath = await repo.importTrackArtwork(
+        trackId: updatedTrack.id,
+        sourceFilePath: sourceArtworkFilePath,
+      );
+    }
+
+    final finalTrack = updatedTrack.copyWith(
+      title: updatedTrack.title.trim(),
+      artist: updatedTrack.artist.trim(),
+      category: updatedTrack.category.trim(),
+      genre: updatedTrack.genre.trim(),
+      relativeArtworkPath: nextArtworkPath,
+      clearArtworkPath: nextArtworkPath == null,
+    );
+
+    await repo.updateTrack(finalTrack);
     state = AsyncData<List<Track>>(await repo.getAllTracks());
+
+    try {
+      await ref
+          .read(audioEngineControllerProvider)
+          .updateTrackMetadata(finalTrack);
+    } catch (_) {
+      // Safe fallback in isolated tests without an audio controller override.
+    }
+
+    _invalidateDependentProviders();
+    return finalTrack;
   }
 
-  /// Removes a track entry from SQLite.
+  /// Stops/removes [trackId] from active playback cleanly before deleting its
+  /// SQLite record and unreferenced physical media files from disk.
   Future<void> deleteTrack(String trackId) async {
+    try {
+      await ref
+          .read(audioEngineControllerProvider)
+          .removeTrackFromQueue(trackId);
+    } catch (_) {
+      // Safe fallback in isolated tests without an audio controller override.
+    }
+
     final repo = ref.read(libraryRepositoryProvider);
     await repo.deleteTrack(trackId);
     state = AsyncData<List<Track>>(await repo.getAllTracks());
+    _invalidateDependentProviders();
+  }
+
+  void _invalidateDependentProviders() {
+    ref.invalidate(playlistsProvider);
+    ref.invalidate(playlistTrackCountsProvider);
+    ref.invalidate(playlistTracksProvider);
+    ref.invalidate(playlistAvailableTracksProvider);
+    ref.invalidate(backupStorageMetricsProvider);
   }
 }
 

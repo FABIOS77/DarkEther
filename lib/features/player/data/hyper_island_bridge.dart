@@ -186,6 +186,7 @@ class HyperIslandPlaybackSync {
 
   String? _lastTrackId;
   bool? _lastIsPlaying;
+  String? _lastMetadataSignature;
 
   Track? _cachedTrack;
   bool _cachedIsPlaying = false;
@@ -261,8 +262,11 @@ class HyperIslandPlaybackSync {
 
     if (!_enabled) return;
 
-    final trackOrPlayStateChanged =
-        _lastTrackId != track.id || _lastIsPlaying != isPlaying;
+    final metadataSignature =
+        '${track.title}|${track.artist}|${track.relativeArtworkPath ?? ''}';
+    final trackOrPlayStateChanged = _lastTrackId != track.id ||
+        _lastIsPlaying != isPlaying ||
+        _lastMetadataSignature != metadataSignature;
     if (!trackOrPlayStateChanged) {
       return;
     }
@@ -292,6 +296,8 @@ class HyperIslandPlaybackSync {
     final accentHex = colorToHex(accentColor);
     _lastTrackId = track.id;
     _lastIsPlaying = isPlaying;
+    _lastMetadataSignature =
+        '${track.title}|${track.artist}|${track.relativeArtworkPath ?? ''}';
 
     String? resolvedArtworkPath;
     final relArt = track.relativeArtworkPath?.trim();
@@ -320,6 +326,7 @@ class HyperIslandPlaybackSync {
   void _resetLastSentState() {
     _lastTrackId = null;
     _lastIsPlaying = null;
+    _lastMetadataSignature = null;
   }
 
   /// Formats a [Color] into an uppercase `#RRGGBB` string.

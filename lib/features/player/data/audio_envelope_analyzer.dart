@@ -6,8 +6,8 @@ import 'package:darkether/core/storage/media_path_resolver.dart';
 
 /// Reads and caches a bass-weighted normalized PCM RMS audio energy curve per
 /// `trackId` from the native `MediaExtractor` + `MediaCodec` method
-/// `analyzeAudioEnvelope` (~4 samples/sec, `160..640` buckets) without
-/// requesting `RECORD_AUDIO`.
+/// `analyzeAudioEnvelope` (`96..140` windows with fast packet-size fallback)
+/// without requesting `RECORD_AUDIO`.
 class AudioEnvelopeAnalyzer {
   AudioEnvelopeAnalyzer({
     required MediaPathResolver pathResolver,
@@ -21,7 +21,7 @@ class AudioEnvelopeAnalyzer {
   final MethodChannel _methodChannel;
 
   /// Optional explicit bucket override. When `null`, Kotlin automatically
-  /// selects ~4 samples/sec clamped between `160` and `640` buckets.
+  /// selects `96..140` evenly distributed windows (`< 400ms` typical).
   final int? defaultBuckets;
 
   final Map<String, List<double>> _cache = <String, List<double>>{};

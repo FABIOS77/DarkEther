@@ -212,6 +212,50 @@ class FakeDarkEtherAudioController implements DarkEtherAudioController {
   }
 
   @override
+  Future<void> updateTrackMetadata(Track track) async {
+    var updatedQueue = false;
+    for (var i = 0; i < _queue.length; i++) {
+      if (_queue[i].id == track.id) {
+        _queue[i] = track;
+        updatedQueue = true;
+      }
+    }
+    if (updatedQueue) {
+      _queueController.add(List<Track>.unmodifiable(_queue));
+    }
+    if (_currentTrack?.id == track.id) {
+      _currentTrack = track;
+      _currentTrackController.add(_currentTrack);
+    }
+  }
+
+  @override
+  Future<void> removeTrackFromQueue(String trackId) async {
+    final idx = _queue.indexWhere((t) => t.id == trackId);
+    if (idx < 0 && _currentTrack?.id != trackId) return;
+    if (idx >= 0) {
+      _queue.removeAt(idx);
+      _queueController.add(List<Track>.unmodifiable(_queue));
+    }
+    if (_currentTrack?.id == trackId) {
+      if (_queue.isEmpty) {
+        _currentTrack = null;
+        _state = _state.copyWith(
+          isPlaying: false,
+          processingState: DarkEtherProcessingState.idle,
+          clearQueueIndex: true,
+        );
+      } else {
+        final nextIdx = idx.clamp(0, _queue.length - 1);
+        _currentTrack = _queue[nextIdx];
+        _state = _state.copyWith(queueIndex: nextIdx);
+      }
+      _currentTrackController.add(_currentTrack);
+      _playbackStateController.add(_state);
+    }
+  }
+
+  @override
   Future<void> dispose() async {
     await _playbackStateController.close();
     await _currentTrackController.close();
@@ -258,6 +302,14 @@ class InMemoryLibraryRepository implements LibraryRepository {
   @override
   Future<void> deleteTrack(String trackId) async {
     _tracks.removeWhere((t) => t.id == trackId);
+  }
+
+  @override
+  Future<String> importTrackArtwork({
+    required String trackId,
+    required String sourceFilePath,
+  }) async {
+    return 'artwork/track_${trackId}_custom.jpg';
   }
 }
 

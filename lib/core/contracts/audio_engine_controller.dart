@@ -156,6 +156,14 @@ abstract interface class DarkEtherAudioController {
   /// Reorders an item in the active queue from [oldIndex] to [newIndex].
   Future<void> reorderQueue(int oldIndex, int newIndex);
 
+  /// Updates metadata (title, artist, artwork, tags) of a [track] live inside
+  /// the active queue/player, refreshing `MediaItem`, HyperIsland, and dominant color.
+  Future<void> updateTrackMetadata(Track track);
+
+  /// Removes [trackId] from the active queue safely, stopping or advancing
+  /// playback when it is the active track so underlying media files can be deleted.
+  Future<void> removeTrackFromQueue(String trackId);
+
   /// Releases audio resources and stream controllers.
   Future<void> dispose();
 }

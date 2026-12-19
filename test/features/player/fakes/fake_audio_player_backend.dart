@@ -130,6 +130,23 @@ class FakeAudioPlayerBackend implements AudioPlayerBackend {
   }
 
   @override
+  Future<void> removeAudioSourceAt(int index) async {
+    if (index < 0 || index >= sources.length) return;
+    sources.removeAt(index);
+    final active = _currentIndex;
+    if (sources.isEmpty) {
+      _currentIndex = null;
+    } else if (active != null) {
+      if (index < active) {
+        _currentIndex = active - 1;
+      } else if (index == active) {
+        _currentIndex = active.clamp(0, sources.length - 1);
+      }
+    }
+    _currentIndexController.add(_currentIndex);
+  }
+
+  @override
   Future<void> play() async {
     playCallCount++;
     _isPlaying = true;

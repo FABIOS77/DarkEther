@@ -60,6 +60,11 @@ class _FakeBackupService implements DarkEtherBackupService {
   }
 
   @override
+  Future<OrphanCleanupResult> purgeOrphanedMediaFiles() async {
+    return OrphanCleanupResult.empty;
+  }
+
+  @override
   Future<BackupExportResult> exportBackup({required String destinationPath}) {
     return exportFullBackup(destinationPath: destinationPath);
   }

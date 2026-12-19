@@ -60,6 +60,9 @@ class BackupSection extends ConsumerWidget {
                 .read(backupControllerProvider.notifier)
                 .saveLastBackupToFolder(),
             onImport: () => _handleImportFlow(context, ref),
+            onPurgeOrphans: () => ref
+                .read(backupControllerProvider.notifier)
+                .purgeOrphanedMediaFiles(),
             onDismissFeedback: () =>
                 ref.read(backupControllerProvider.notifier).clearFeedback(),
           );
@@ -409,6 +412,7 @@ class _BackupActionsCard extends StatelessWidget {
     required this.onShare,
     required this.onSaveToFolder,
     required this.onImport,
+    required this.onPurgeOrphans,
     required this.onDismissFeedback,
   });
 
@@ -418,6 +422,7 @@ class _BackupActionsCard extends StatelessWidget {
   final VoidCallback onShare;
   final VoidCallback onSaveToFolder;
   final VoidCallback onImport;
+  final VoidCallback onPurgeOrphans;
   final VoidCallback onDismissFeedback;
 
   @override
@@ -510,6 +515,39 @@ class _BackupActionsCard extends StatelessWidget {
                     state.status == BackupOperationStatus.importing
                         ? 'Restaurando biblioteca...'
                         : 'Importar respaldo .darkether',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          OutlinedButton(
+            key: const Key('backup_purge_orphans_button'),
+            onPressed: isBusy ? null : onPurgeOrphans,
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(double.infinity, 48),
+              padding: EdgeInsets.symmetric(
+                horizontal: isCompact ? 12 : 18,
+                vertical: 12,
+              ),
+              foregroundColor: colors.textSecondary,
+              side: BorderSide(color: colors.surfaceBorder),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: <Widget>[
+                const Icon(Icons.cleaning_services_outlined, size: 19),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    state.status == BackupOperationStatus.cleaning
+                        ? 'Limpiando archivos residuales...'
+                        : 'Limpiar archivos residuales',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),

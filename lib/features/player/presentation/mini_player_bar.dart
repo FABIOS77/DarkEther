@@ -62,7 +62,7 @@ class MiniPlayerBar extends ConsumerWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = constraints.maxWidth < 330;
-        final artworkSize = compact ? 36.0 : 44.0;
+        final artworkSize = compact ? 32.0 : 40.0;
 
         return RepaintBoundary(
           child: GestureDetector(

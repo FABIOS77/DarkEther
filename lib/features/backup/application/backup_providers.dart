@@ -105,6 +105,7 @@ enum BackupOperationStatus {
   exporting,
   inspecting,
   importing,
+  cleaning,
   sharing,
   savingToFolder,
   success,
@@ -136,6 +137,7 @@ class BackupOperationState {
       status == BackupOperationStatus.exporting ||
       status == BackupOperationStatus.inspecting ||
       status == BackupOperationStatus.importing ||
+      status == BackupOperationStatus.cleaning ||
       status == BackupOperationStatus.sharing ||
       status == BackupOperationStatus.savingToFolder;
 
@@ -413,6 +415,45 @@ class BackupController extends Notifier<BackupOperationState> {
         clearErrorMessage: true,
       );
       return summary;
+    } catch (error) {
+      state = state.copyWith(
+        status: BackupOperationStatus.error,
+        errorMessage: _friendlyError(error),
+        clearStatusMessage: true,
+      );
+      return null;
+    }
+  }
+
+  /// Removes orphaned audio/artwork files not referenced by SQLite and refreshes
+  /// storage usage metrics immediately.
+  Future<OrphanCleanupResult?> purgeOrphanedMediaFiles() async {
+    if (state.isBusy) return null;
+
+    final service = ref.read(darkEtherBackupServiceProvider);
+    state = state.copyWith(
+      status: BackupOperationStatus.cleaning,
+      clearErrorMessage: true,
+      clearStatusMessage: true,
+      clearProgress: true,
+    );
+
+    try {
+      final result = await service.purgeOrphanedMediaFiles();
+      ref.invalidate(backupStorageMetricsProvider);
+
+      final message = result.hasDeletedFiles
+          ? 'Limpieza completada: ${result.deletedFilesCount} '
+              'archivo(s) residuales eliminados '
+              '(${formatBackupBytes(result.freedBytes)} liberados).'
+          : 'No se encontraron archivos residuales; el almacenamiento está limpio.';
+
+      state = state.copyWith(
+        status: BackupOperationStatus.success,
+        statusMessage: message,
+        clearErrorMessage: true,
+      );
+      return result;
     } catch (error) {
       state = state.copyWith(
         status: BackupOperationStatus.error,

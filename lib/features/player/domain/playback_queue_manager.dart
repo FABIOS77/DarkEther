@@ -165,6 +165,62 @@ class PlaybackQueueManager {
     return true;
   }
 
+  /// Replaces metadata for [updated] in both [_originalQueue] and [_activeQueue].
+  ({bool updatedInQueue, bool updatedCurrent}) updateTrack(Track updated) {
+    var updatedInQueue = false;
+    for (var i = 0; i < _originalQueue.length; i++) {
+      if (_originalQueue[i].id == updated.id) {
+        _originalQueue[i] = updated;
+        updatedInQueue = true;
+      }
+    }
+    for (var i = 0; i < _activeQueue.length; i++) {
+      if (_activeQueue[i].id == updated.id) {
+        _activeQueue[i] = updated;
+        updatedInQueue = true;
+      }
+    }
+    final isCurrent = currentTrack?.id == updated.id;
+    return (updatedInQueue: updatedInQueue, updatedCurrent: isCurrent);
+  }
+
+  /// Removes [trackId] from both queues, preserving valid [currentIndex].
+  ({bool wasInQueue, bool wasCurrent, int? removedActiveIndex}) removeTrack(
+    String trackId,
+  ) {
+    final activeIdx = _activeQueue.indexWhere((track) => track.id == trackId);
+    final originalRemoved = _originalQueue.any((track) => track.id == trackId);
+    _originalQueue.removeWhere((track) => track.id == trackId);
+
+    if (activeIdx < 0) {
+      return (
+        wasInQueue: originalRemoved,
+        wasCurrent: false,
+        removedActiveIndex: null,
+      );
+    }
+
+    final current = _currentIndex;
+    final wasCurrent = current != null && current == activeIdx;
+    _activeQueue.removeAt(activeIdx);
+
+    if (_activeQueue.isEmpty) {
+      _currentIndex = null;
+    } else if (current != null) {
+      if (activeIdx < current) {
+        _currentIndex = current - 1;
+      } else if (activeIdx == current) {
+        _currentIndex = current.clamp(0, _activeQueue.length - 1);
+      }
+    }
+
+    return (
+      wasInQueue: true,
+      wasCurrent: wasCurrent,
+      removedActiveIndex: activeIdx,
+    );
+  }
+
   /// Appends [tracks] (typically from smart auto-play) to both [_originalQueue]
   /// and [_activeQueue], skipping any track IDs already present.
   ///

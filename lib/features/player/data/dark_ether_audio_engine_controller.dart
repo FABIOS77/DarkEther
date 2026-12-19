@@ -71,5 +71,13 @@ class DarkEtherAudioEngineController implements DarkEtherAudioController {
       _handler.reorderQueue(oldIndex, newIndex);
 
   @override
+  Future<void> updateTrackMetadata(Track track) =>
+      _handler.updateTrackMetadata(track);
+
+  @override
+  Future<void> removeTrackFromQueue(String trackId) =>
+      _handler.removeTrackFromQueue(trackId);
+
+  @override
   Future<void> dispose() => _handler.disposeEngine();
 }

@@ -9,6 +9,7 @@ import 'package:darkether/core/models/track.dart';
 import 'package:darkether/core/storage/media_path_resolver.dart';
 import 'package:darkether/core/theme/dark_ether_theme.dart';
 import 'package:darkether/features/library/application/library_providers.dart';
+import 'package:darkether/features/library/presentation/track_editor_sheet.dart';
 import 'package:darkether/features/player/application/player_providers.dart';
 import 'package:darkether/features/player/presentation/player_queue_sheet.dart';
 import 'package:darkether/shared/widgets/dark_ether_branding.dart';
@@ -241,6 +242,10 @@ class _FullScreenPlayerScreenState
                     .toggleFavorite(currentTrack);
               }
 
+              void onEditTrack() {
+                TrackEditorSheet.show(context, track: currentTrack);
+              }
+
               return switch (mode) {
                 DarkEtherLayoutMode.floatingCompact =>
                   _FloatingCompactPlayerLayout(
@@ -252,6 +257,7 @@ class _FullScreenPlayerScreenState
                     autoPlayEnabled: autoPlayEnabled,
                     queueLength: effectiveQueue.length,
                     onClose: () => Navigator.of(context).maybePop(),
+                    onEditTrack: onEditTrack,
                     onToggleFavorite: onToggleFavorite,
                     onToggleAutoPlay: controller.toggleAutoPlay,
                     onOpenQueue: () => PlayerQueueSheet.show(context),
@@ -265,6 +271,7 @@ class _FullScreenPlayerScreenState
                     transportBar: transportBar,
                     autoPlayEnabled: autoPlayEnabled,
                     onClose: () => Navigator.of(context).maybePop(),
+                    onEditTrack: onEditTrack,
                     onToggleFavorite: onToggleFavorite,
                     onToggleAutoPlay: controller.toggleAutoPlay,
                   ),
@@ -278,6 +285,7 @@ class _FullScreenPlayerScreenState
                     autoPlayEnabled: autoPlayEnabled,
                     queueLength: effectiveQueue.length,
                     onClose: () => Navigator.of(context).maybePop(),
+                    onEditTrack: onEditTrack,
                     onToggleFavorite: onToggleFavorite,
                     onToggleAutoPlay: controller.toggleAutoPlay,
                     onOpenQueue: () => PlayerQueueSheet.show(context),
@@ -301,6 +309,7 @@ class _PortraitStandardPlayerLayout extends StatelessWidget {
     required this.autoPlayEnabled,
     required this.queueLength,
     required this.onClose,
+    required this.onEditTrack,
     required this.onToggleFavorite,
     required this.onToggleAutoPlay,
     required this.onOpenQueue,
@@ -314,6 +323,7 @@ class _PortraitStandardPlayerLayout extends StatelessWidget {
   final bool autoPlayEnabled;
   final int queueLength;
   final VoidCallback onClose;
+  final VoidCallback onEditTrack;
   final VoidCallback onToggleFavorite;
   final VoidCallback onToggleAutoPlay;
   final VoidCallback onOpenQueue;
@@ -336,6 +346,7 @@ class _PortraitStandardPlayerLayout extends StatelessWidget {
             subtitle: _sourceLabel(track.sourceType),
             compact: false,
             onClose: onClose,
+            onEditTrack: onEditTrack,
             onOpenQueue: onOpenQueue,
           ),
           const Spacer(),
@@ -440,6 +451,7 @@ class _FloatingCompactPlayerLayout extends StatelessWidget {
     required this.autoPlayEnabled,
     required this.queueLength,
     required this.onClose,
+    required this.onEditTrack,
     required this.onToggleFavorite,
     required this.onToggleAutoPlay,
     required this.onOpenQueue,
@@ -453,6 +465,7 @@ class _FloatingCompactPlayerLayout extends StatelessWidget {
   final bool autoPlayEnabled;
   final int queueLength;
   final VoidCallback onClose;
+  final VoidCallback onEditTrack;
   final VoidCallback onToggleFavorite;
   final VoidCallback onToggleAutoPlay;
   final VoidCallback onOpenQueue;
@@ -473,6 +486,7 @@ class _FloatingCompactPlayerLayout extends StatelessWidget {
             subtitle: 'Modo compacto',
             compact: true,
             onClose: onClose,
+            onEditTrack: onEditTrack,
             onOpenQueue: onOpenQueue,
           ),
           const Spacer(),
@@ -601,6 +615,7 @@ class _SplitLandscapePlayerLayout extends StatelessWidget {
     required this.transportBar,
     required this.autoPlayEnabled,
     required this.onClose,
+    required this.onEditTrack,
     required this.onToggleFavorite,
     required this.onToggleAutoPlay,
   });
@@ -612,6 +627,7 @@ class _SplitLandscapePlayerLayout extends StatelessWidget {
   final Widget transportBar;
   final bool autoPlayEnabled;
   final VoidCallback onClose;
+  final VoidCallback onEditTrack;
   final VoidCallback onToggleFavorite;
   final VoidCallback onToggleAutoPlay;
 
@@ -629,6 +645,7 @@ class _SplitLandscapePlayerLayout extends StatelessWidget {
             subtitle: _sourceLabel(track.sourceType),
             compact: isShort,
             onClose: onClose,
+            onEditTrack: onEditTrack,
             trailing: _AutoPlayChip(
               enabled: autoPlayEnabled,
               compact: true,
@@ -786,8 +803,8 @@ class _SwipeableArtworkPager extends StatelessWidget {
         return LayoutBuilder(
           builder: (context, box) {
             final maxSide = box.biggest.shortestSide;
-            final haloMargin = compact ? 8.0 : 18.0;
-            final artworkSide = math.max(48.0, maxSide - haloMargin);
+            final haloMargin = compact ? 10.0 : 22.0;
+            final artworkSide = math.max(44.0, maxSide - haloMargin);
             final radius = compact ? 14.0 : 20.0;
 
             final rawArtwork = DarkEtherArtwork(
@@ -1025,6 +1042,7 @@ class _PlayerTopBar extends StatelessWidget {
     required this.subtitle,
     required this.compact,
     required this.onClose,
+    this.onEditTrack,
     this.onOpenQueue,
     this.trailing,
   });
@@ -1032,6 +1050,7 @@ class _PlayerTopBar extends StatelessWidget {
   final String subtitle;
   final bool compact;
   final VoidCallback onClose;
+  final VoidCallback? onEditTrack;
   final VoidCallback? onOpenQueue;
   final Widget? trailing;
 
@@ -1079,15 +1098,32 @@ class _PlayerTopBar extends StatelessWidget {
               ],
             ),
           ),
+          if (onEditTrack != null)
+            IconButton(
+              key: const Key('player_edit_track_button'),
+              tooltip: 'Editar pista y carátula',
+              constraints: BoxConstraints(
+                minWidth: compact ? 36 : 48,
+                minHeight: compact ? 36 : 48,
+              ),
+              padding: EdgeInsets.zero,
+              onPressed: onEditTrack,
+              icon: Icon(
+                Icons.edit_outlined,
+                size: compact ? 18 : 20,
+                color: colors.textSecondary,
+              ),
+            ),
           if (trailing != null)
             trailing!
           else if (onOpenQueue != null)
             IconButton(
               tooltip: 'Abrir cola',
               constraints: BoxConstraints(
-                minWidth: compact ? 40 : 48,
-                minHeight: compact ? 40 : 48,
+                minWidth: compact ? 36 : 48,
+                minHeight: compact ? 36 : 48,
               ),
+              padding: EdgeInsets.zero,
               onPressed: onOpenQueue,
               icon: Icon(
                 Icons.queue_music_rounded,
@@ -1095,7 +1131,7 @@ class _PlayerTopBar extends StatelessWidget {
                 color: colors.textPrimary,
               ),
             )
-          else
+          else if (onEditTrack == null)
             SizedBox(width: compact ? 40 : 48),
         ],
       ),
