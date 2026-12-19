@@ -108,7 +108,6 @@ List<Override> buildBackupLifecycleOverrides() {
         ref.invalidate(playlistAvailableTracksProvider);
         ref.invalidate(backupStorageMetricsProvider);
         ref.invalidate(xiaomiBatteryGuideProvider);
-        ref.invalidate(hyperIslandSettingsProvider);
       };
     }),
   ];

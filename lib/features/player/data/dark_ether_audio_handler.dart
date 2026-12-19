@@ -15,7 +15,6 @@ import 'package:darkether/features/player/data/artwork_color_extractor.dart';
 import 'package:darkether/features/player/data/audio_player_backend.dart';
 import 'package:darkether/features/player/data/audio_session_gateway.dart';
 import 'package:darkether/features/player/data/dark_ether_audio_service_config.dart';
-import 'package:darkether/features/player/data/hyper_island_bridge.dart';
 import 'package:darkether/features/player/domain/playback_queue_manager.dart';
 import 'package:darkether/features/player/domain/player_track_repository.dart';
 import 'package:darkether/features/player/domain/replay_value_stream.dart';
@@ -40,7 +39,6 @@ class DarkEtherAudioHandler extends BaseAudioHandler
     required MediaPathResolver pathResolver,
     required PlayerTrackRepository trackRepository,
     required ArtworkColorExtractor artworkColorExtractor,
-    HyperIslandPlaybackSync? hyperIslandSync,
     math.Random? shuffleRandom,
     this.duckVolumeFactor = 0.3,
     this.skipPreviousRestartThreshold = const Duration(seconds: 3),
@@ -50,7 +48,6 @@ class DarkEtherAudioHandler extends BaseAudioHandler
         _pathResolver = pathResolver,
         _trackRepository = trackRepository,
         _artworkColorExtractor = artworkColorExtractor,
-        _hyperIslandSync = hyperIslandSync,
         _queueManager = PlaybackQueueManager(random: shuffleRandom),
         _autoPlayEnabled = initialAutoPlayEnabled,
         _autoPlaySubject = ReplayValueSubject<bool>(initialAutoPlayEnabled),
@@ -84,11 +81,7 @@ class DarkEtherAudioHandler extends BaseAudioHandler
   final MediaPathResolver _pathResolver;
   final PlayerTrackRepository _trackRepository;
   final ArtworkColorExtractor _artworkColorExtractor;
-  final HyperIslandPlaybackSync? _hyperIslandSync;
   final PlaybackQueueManager _queueManager;
-
-  /// Optional Xiaomi HyperIsland Focus API synchronizer attached at bootstrap.
-  HyperIslandPlaybackSync? get hyperIslandSync => _hyperIslandSync;
 
   /// Multiplier applied to volume during transient ducking interruptions.
   final double duckVolumeFactor;
@@ -185,9 +178,6 @@ class DarkEtherAudioHandler extends BaseAudioHandler
     _positionSub = _playerBackend.positionStream.listen((position) {
       if (_isDisposed) return;
       _positionSubject.add(position);
-      if (_playerBackend.isPlaying) {
-        _syncHyperIsland(positionOverride: position);
-      }
     });
     _currentIndexSub =
         _playerBackend.currentIndexStream.listen(_handleCurrentIndexChanged);
@@ -227,12 +217,6 @@ class DarkEtherAudioHandler extends BaseAudioHandler
     _durationSub = null;
     _interruptionSub = null;
     _becomingNoisySub = null;
-
-    try {
-      await _hyperIslandSync?.dismiss();
-    } catch (_) {
-      // Never block engine disposal.
-    }
 
     try {
       await _audioSession.setActive(false);
@@ -400,7 +384,6 @@ class DarkEtherAudioHandler extends BaseAudioHandler
     await _restoreVolumeIfDucked();
     await _playerBackend.stop();
     await _audioSession.setActive(false);
-    await _hyperIslandSync?.dismiss();
     _broadcastPlaybackState(
       BackendPlaybackSnapshot(
         isPlaying: false,
@@ -410,7 +393,6 @@ class DarkEtherAudioHandler extends BaseAudioHandler
         duration: _playerBackend.duration,
         currentIndex: _queueManager.currentIndex,
       ),
-      suppressHyperIsland: true,
     );
   }
 
@@ -769,32 +751,6 @@ class DarkEtherAudioHandler extends BaseAudioHandler
     if (_isDisposed || generation != _colorRequestGeneration) return;
     if (_currentTrackSubject.value?.id != track.id) return;
     _dominantColorSubject.add(color, distinct: true);
-    _syncHyperIsland(accentColorOverride: color);
-  }
-
-  void _syncHyperIsland({
-    Duration? positionOverride,
-    Color? accentColorOverride,
-  }) {
-    final sync = _hyperIslandSync;
-    if (sync == null || _isDisposed) return;
-    final activeTrack = _queueManager.currentTrack;
-    if (activeTrack == null) return;
-    final state = _playbackStateSubject.value;
-    if (state.processingState == DarkEtherProcessingState.idle &&
-        !state.isPlaying) {
-      return;
-    }
-
-    sync.onPlaybackUpdated(
-      track: activeTrack,
-      isPlaying: state.isPlaying,
-      position: positionOverride ?? _positionSubject.value,
-      duration: state.duration ?? _playerBackend.duration,
-      accentColor: accentColorOverride ??
-          _dominantColorSubject.value ??
-          DarkEtherPalette.primaryViolet,
-    );
   }
 
   void _republishCurrentPlaybackState() {
@@ -812,10 +768,7 @@ class DarkEtherAudioHandler extends BaseAudioHandler
     );
   }
 
-  void _broadcastPlaybackState(
-    BackendPlaybackSnapshot snapshot, {
-    bool suppressHyperIsland = false,
-  }) {
+  void _broadcastPlaybackState(BackendPlaybackSnapshot snapshot) {
     final queueIndex = _queueManager.currentIndex ?? snapshot.currentIndex;
     final activeTrack = _queueManager.currentTrack;
     final resolvedDuration = snapshot.duration ??
@@ -861,10 +814,6 @@ class DarkEtherAudioHandler extends BaseAudioHandler
         errorMessage: snapshot.errorMessage,
       ),
     );
-
-    if (!suppressHyperIsland) {
-      _syncHyperIsland(positionOverride: snapshot.position);
-    }
   }
 
   ResolvedAudioSource _resolveAudioSource(Track track) {

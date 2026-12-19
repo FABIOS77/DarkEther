@@ -964,12 +964,42 @@ class _YtDlpEngineCard extends StatelessWidget {
                     style: textTheme.titleSmall,
                   ),
                 ),
+                if (updateState.installedVersion != null)
+                  Container(
+                    key: const Key('ytdlp_version_badge'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colors.surfaceDark,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: colors.primaryViolet.withValues(alpha: 0.5),
+                      ),
+                    ),
+                    child: Text(
+                      'v${updateState.installedVersion}',
+                      style: textTheme.labelSmall?.copyWith(
+                        color: colors.etherGlow,
+                      ),
+                    ),
+                  ),
               ],
             ),
             const SizedBox(height: 6),
+            if (updateState.installedVersion != null) ...<Widget>[
+              Text(
+                'Versión instalada: ${updateState.installedVersion}',
+                style: textTheme.labelSmall?.copyWith(
+                  color: colors.etherGlow,
+                ),
+              ),
+              const SizedBox(height: 4),
+            ],
             Text(
               updateState.message ??
-                  'Actualiza el binario yt-dlp en el dispositivo sin reinstalar la app.',
+                  'Actualiza el binario yt-dlp (canal nightly) en el dispositivo sin reinstalar la app.',
               style: textTheme.bodySmall?.copyWith(
                 color: updateState.status == YtDlpUpdateStatus.updated
                     ? colors.etherGlow

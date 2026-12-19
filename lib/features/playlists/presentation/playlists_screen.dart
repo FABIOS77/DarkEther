@@ -72,19 +72,19 @@ class _PlaylistsScreenState extends ConsumerState<PlaylistsScreen> {
                   compact ? 10 : 16,
                   8,
                 ),
-                child: Row(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    DarkEtherBrandMark(
-                      size: compact ? 28 : 34,
-                      borderRadius: 9,
-                      showGlow: !compact,
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text(
+                    Row(
+                      children: <Widget>[
+                        DarkEtherBrandMark(
+                          size: compact ? 28 : 34,
+                          borderRadius: 9,
+                          showGlow: !compact,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
                             'Playlists',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -92,29 +92,24 @@ class _PlaylistsScreenState extends ConsumerState<PlaylistsScreen> {
                                 ? textTheme.titleLarge
                                 : textTheme.headlineMedium,
                           ),
-                          if (!compact)
-                            Text(
-                              'Colecciones offline por categoría y estilo',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: textTheme.bodySmall,
-                            ),
-                        ],
-                      ),
+                        ),
+                        const SizedBox(width: 10),
+                        DarkEtherNewPlaylistButton(
+                          compact: compact,
+                          onPressed: () => PlaylistEditorSheet.show(context),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 8),
-                    if (compact)
-                      IconButton.filled(
-                        tooltip: 'Nueva playlist',
-                        onPressed: () => PlaylistEditorSheet.show(context),
-                        icon: const Icon(Icons.add_rounded, size: 20),
-                      )
-                    else
-                      FilledButton.icon(
-                        onPressed: () => PlaylistEditorSheet.show(context),
-                        icon: const Icon(Icons.add_rounded, size: 18),
-                        label: const Text('Nueva'),
+                    if (!compact) ...<Widget>[
+                      const SizedBox(height: 6),
+                      Text(
+                        'Colecciones offline por categoría y estilo',
+                        maxLines: 2,
+                        style: textTheme.bodySmall?.copyWith(
+                          color: colors.textSecondary,
+                        ),
                       ),
+                    ],
                   ],
                 ),
               ),
@@ -553,4 +548,122 @@ String _subtitleFor(Playlist playlist, int trackCount) {
     if (playlist.styleTag.trim().isNotEmpty) playlist.styleTag.trim(),
   ];
   return parts.join(' · ');
+}
+
+/// Branded obsidian capsule CTA with a metallic violet gradient border and
+/// tactile press scale feedback (`>= 48dp` touch target across all viewports).
+class DarkEtherNewPlaylistButton extends StatefulWidget {
+  const DarkEtherNewPlaylistButton({
+    super.key,
+    required this.onPressed,
+    this.compact = false,
+  });
+
+  final VoidCallback onPressed;
+  final bool compact;
+
+  @override
+  State<DarkEtherNewPlaylistButton> createState() =>
+      _DarkEtherNewPlaylistButtonState();
+}
+
+class _DarkEtherNewPlaylistButtonState
+    extends State<DarkEtherNewPlaylistButton> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.darkEtherColors;
+    final textTheme = Theme.of(context).textTheme;
+    final radius = BorderRadius.circular(widget.compact ? 14 : 24);
+
+    return Tooltip(
+      message: 'Nueva playlist',
+      child: AnimatedScale(
+        scale: _pressed ? 0.95 : 1.0,
+        duration: const Duration(milliseconds: 110),
+        curve: Curves.easeOutCubic,
+        child: Container(
+          key: const Key('darkether_new_playlist_button'),
+          constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+          decoration: BoxDecoration(
+            borderRadius: radius,
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: <Color>[
+                colors.primaryViolet,
+                colors.neonViolet,
+                colors.etherGlow,
+              ],
+            ),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: colors.primaryViolet.withValues(alpha: 0.28),
+                blurRadius: 12,
+                spreadRadius: 0.5,
+                offset: const Offset(0, 2),
+              ),
+            ],
+          ),
+          padding: const EdgeInsets.all(1.4),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: radius,
+            child: Ink(
+              decoration: BoxDecoration(
+                borderRadius: radius,
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: <Color>[
+                    colors.surfaceElevated,
+                    colors.surfaceDark,
+                  ],
+                ),
+              ),
+              child: InkWell(
+                borderRadius: radius,
+                splashColor: colors.neonViolet.withValues(alpha: 0.24),
+                highlightColor: colors.primaryViolet.withValues(alpha: 0.16),
+                onHighlightChanged: (highlighted) {
+                  if (_pressed != highlighted) {
+                    setState(() => _pressed = highlighted);
+                  }
+                },
+                onTap: widget.onPressed,
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: widget.compact ? 12 : 15,
+                    vertical: 10,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: <Widget>[
+                      Icon(
+                        Icons.add_rounded,
+                        size: 20,
+                        color: colors.etherGlow,
+                      ),
+                      if (!widget.compact) ...<Widget>[
+                        const SizedBox(width: 6),
+                        Text(
+                          'Nueva',
+                          style: textTheme.labelLarge?.copyWith(
+                            color: colors.textPrimary,
+                            letterSpacing: 0.25,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

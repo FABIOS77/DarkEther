@@ -38,21 +38,21 @@ import java.util.ArrayDeque
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.pow
+import kotlin.math.sqrt
 
 /**
- * Native Android audio extractor bridge for DarkEther.
+ * Native Android audio extractor & envelope analysis bridge for DarkEther.
  *
  * Bridges Flutter's [MethodChannel] (`com.darkether.app/extractor/methods`) and
  * [EventChannel] (`com.darkether.app/extractor/progress`) to:
- * - `youtubedl-android` (`yt-dlp`) + bundled FFmpeg for YouTube & TikTok URLs.
+ * - `youtubedl-android` (`yt-dlp`) + bundled FFmpeg for YouTube (with anti-403 /
+ *   anti-SABR multi-client fallback & granular line progress) and TikTok URLs.
  * - Fast native Android [MediaExtractor] + [MediaMuxer] for local MP4/MOV AAC -> M4A.
  * - Embedded FFmpeg fallback (with explicit `LD_LIBRARY_PATH`) for transcoding
  *   non-AAC local videos or MP3/Opus/WAV/FLAC target formats.
- *
- * Concurrency & recovery guarantees:
- * - Initialization failures NEVER leave locks or flags stuck; every retry starts clean.
- * - All error replies include full readable class/message/cause diagnostics.
- * - All heavy I/O runs strictly on [Dispatchers.IO]; channel replies run on [Dispatchers.Main].
+ * - Zero-permission [MediaExtractor] audio packet energy envelope analysis for
+ *   reactive artwork borders (`analyzeAudioEnvelope`).
  */
 class DarkEtherExtractorEngine(
     context: Context,
@@ -71,6 +71,7 @@ class DarkEtherExtractorEngine(
         private const val SOCKET_TIMEOUT_SECONDS = "20"
         private const val NETWORK_RETRIES = "3"
         private const val MIN_MUXER_BUFFER_BYTES = 256 * 1024
+        private const val DOWNLOAD_EMIT_THROTTLE_MS = 120L
 
         private val ALLOWED_FORMATS = setOf("m4a", "mp3", "opus", "wav", "flac")
         private val AUDIO_EXTENSIONS = setOf("m4a", "mp3", "opus", "wav", "flac", "ogg", "aac", "webm")
@@ -92,6 +93,7 @@ class DarkEtherExtractorEngine(
             "vt.tiktok.com",
         )
 
+        private val DOWNLOAD_PERCENT_REGEX = Regex("""(\d+(?:\.\d+)?)%""")
         private val FFMPEG_TIME_REGEX = Regex("""time=(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?""")
     }
 
@@ -104,6 +106,8 @@ class DarkEtherExtractorEngine(
     private var isYoutubeDlInitialized: Boolean = false
     @Volatile
     private var isFfmpegInitialized: Boolean = false
+    @Volatile
+    private var hasAutoUpdatedYtDlpInSession: Boolean = false
 
     @Volatile
     private var eventSink: EventChannel.EventSink? = null
@@ -124,9 +128,11 @@ class DarkEtherExtractorEngine(
         when (call.method) {
             "initEngine" -> handleInitEngine(result)
             "updateYtDlp" -> handleUpdateYtDlp(result)
+            "getYtDlpVersion" -> handleGetYtDlpVersion(result)
             "extractFromUrl" -> handleExtractFromUrl(call, result)
             "extractFromLocalVideo" -> handleExtractFromLocalVideo(call, result)
             "cancelTask" -> handleCancelTask(call, result)
+            "analyzeAudioEnvelope" -> handleAnalyzeAudioEnvelope(call, result)
             else -> result.notImplemented()
         }
     }
@@ -169,6 +175,35 @@ class DarkEtherExtractorEngine(
         scope.launch {
             val status = updateYtDlpInternal()
             replySuccess(result, status)
+        }
+    }
+
+    private fun handleGetYtDlpVersion(result: MethodChannel.Result) {
+        scope.launch {
+            val version = try {
+                if (!isYoutubeDlInitialized) {
+                    initYoutubeDlOnlyInternal()
+                }
+                YoutubeDL.getInstance().version(appContext)?.trim()?.takeIf { it.isNotEmpty() }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Unable to read yt-dlp version: ${formatThrowable(e)}")
+                null
+            }
+            replySuccess(result, version)
+        }
+    }
+
+    private fun handleAnalyzeAudioEnvelope(call: MethodCall, result: MethodChannel.Result) {
+        val filePath = call.argument<String>("filePath")?.trim().orEmpty()
+        val buckets = (call.argument<Number>("buckets")?.toInt() ?: 96).coerceIn(16, 256)
+        if (filePath.isEmpty()) {
+            result.success(emptyList<Double>())
+            return
+        }
+
+        scope.launch {
+            val envelope = analyzeAudioEnvelopeInternal(filePath, buckets)
+            replySuccess(result, envelope)
         }
     }
 
@@ -297,12 +332,6 @@ class DarkEtherExtractorEngine(
         }
     }
 
-    /**
-     * Initializes both `youtubedl-android` and bundled `FFmpeg`.
-     *
-     * Any failure resets the failed component's flag cleanly inside [initMutex]
-     * so subsequent retries never stall or inherit corrupted state.
-     */
     private suspend fun initEngineInternal(): Boolean = withContext(Dispatchers.IO) {
         if (isYoutubeDlInitialized && isFfmpegInitialized) return@withContext true
         initMutex.withLock {
@@ -334,10 +363,24 @@ class DarkEtherExtractorEngine(
         }
     }
 
-    /**
-     * Initializes only the bundled FFmpeg runtime for local transcoding fallback
-     * without requiring Python/`YoutubeDL` to initialize first.
-     */
+    private suspend fun initYoutubeDlOnlyInternal(): Boolean = withContext(Dispatchers.IO) {
+        if (isYoutubeDlInitialized) return@withContext true
+        initMutex.withLock {
+            if (isYoutubeDlInitialized) return@withLock true
+            try {
+                YoutubeDL.getInstance().init(appContext)
+                isYoutubeDlInitialized = true
+                true
+            } catch (e: Throwable) {
+                isYoutubeDlInitialized = false
+                throw IllegalStateException(
+                    "YoutubeDL init failed (${formatThrowable(e)})",
+                    e,
+                )
+            }
+        }
+    }
+
     private suspend fun initFfmpegInternal(): Boolean = withContext(Dispatchers.IO) {
         if (isFfmpegInitialized) return@withContext true
         initMutex.withLock {
@@ -356,6 +399,10 @@ class DarkEtherExtractorEngine(
         }
     }
 
+    /**
+     * Updates the embedded `yt-dlp` binary prioritizing [YoutubeDL.UpdateChannel.NIGHTLY]
+     * (critical for keeping up with YouTube 403/SABR changes), falling back to STABLE.
+     */
     private suspend fun updateYtDlpInternal(): String = withContext(Dispatchers.IO) {
         try {
             initEngineInternal()
@@ -365,35 +412,34 @@ class DarkEtherExtractorEngine(
         }
 
         try {
-            val stableStatus = YoutubeDL.getInstance().updateYoutubeDL(
-                appContext,
-                YoutubeDL.UpdateChannel.STABLE,
-            )
-            when (stableStatus) {
-                YoutubeDL.UpdateStatus.DONE -> return@withContext STATUS_UPDATED
-                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> return@withContext STATUS_ALREADY_UP_TO_DATE
-                else -> Log.w(TAG, "yt-dlp STABLE channel returned unexpected status: $stableStatus")
-            }
-        } catch (stableError: Throwable) {
-            Log.e(TAG, "yt-dlp STABLE update failed: ${formatThrowable(stableError)}", stableError)
-        }
-
-        // Fallback to NIGHTLY channel if STABLE failed (e.g., GitHub asset mismatch).
-        try {
             val nightlyStatus = YoutubeDL.getInstance().updateYoutubeDL(
                 appContext,
                 YoutubeDL.UpdateChannel.NIGHTLY,
             )
             when (nightlyStatus) {
-                YoutubeDL.UpdateStatus.DONE -> STATUS_UPDATED
-                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> STATUS_ALREADY_UP_TO_DATE
-                else -> {
-                    Log.w(TAG, "yt-dlp NIGHTLY channel returned unexpected status: $nightlyStatus")
-                    STATUS_ERROR
-                }
+                YoutubeDL.UpdateStatus.DONE -> return@withContext STATUS_UPDATED
+                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> return@withContext STATUS_ALREADY_UP_TO_DATE
+                else -> Log.w(TAG, "yt-dlp NIGHTLY channel returned unexpected status: $nightlyStatus")
             }
         } catch (nightlyError: Throwable) {
             Log.e(TAG, "yt-dlp NIGHTLY update failed: ${formatThrowable(nightlyError)}", nightlyError)
+        }
+
+        try {
+            val stableStatus = YoutubeDL.getInstance().updateYoutubeDL(
+                appContext,
+                YoutubeDL.UpdateChannel.STABLE,
+            )
+            when (stableStatus) {
+                YoutubeDL.UpdateStatus.DONE -> STATUS_UPDATED
+                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> STATUS_ALREADY_UP_TO_DATE
+                else -> {
+                    Log.w(TAG, "yt-dlp STABLE channel returned unexpected status: $stableStatus")
+                    STATUS_ERROR
+                }
+            }
+        } catch (stableError: Throwable) {
+            Log.e(TAG, "yt-dlp STABLE update failed: ${formatThrowable(stableError)}", stableError)
             STATUS_ERROR
         }
     }
@@ -405,12 +451,11 @@ class DarkEtherExtractorEngine(
         format: String,
         platform: String,
     ): Map<String, Any?> = withContext(Dispatchers.IO) {
-        // Emit immediate feedback before blocking on engine init or network metadata fetch.
         emitProgress(
             taskId = taskId,
             progress = 0.05,
             stage = "fetching",
-            message = "Preparando motor extractor y obteniendo metadatos...",
+            message = "Preparando motor extractor...",
         )
 
         initEngineInternal()
@@ -420,69 +465,153 @@ class DarkEtherExtractorEngine(
         val safePrefix = "de_${sanitizeFilePrefix(taskId)}"
         val outputTemplate = File(outDir, "$safePrefix.%(ext)s").absolutePath
 
+        if (platform == "youtube") {
+            return@withContext extractFromYouTubeWithAnti403(
+                taskId = taskId,
+                url = url,
+                outDir = outDir,
+                safePrefix = safePrefix,
+                outputTemplate = outputTemplate,
+                format = format,
+            )
+        }
+
+        // Preserve existing TikTok flow cleanly with real-time granular progress.
+        extractFromTikTokInternal(
+            taskId = taskId,
+            url = url,
+            outDir = outDir,
+            safePrefix = safePrefix,
+            outputTemplate = outputTemplate,
+            format = format,
+        )
+    }
+
+    private suspend fun extractFromYouTubeWithAnti403(
+        taskId: String,
+        url: String,
+        outDir: File,
+        safePrefix: String,
+        outputTemplate: String,
+        format: String,
+    ): Map<String, Any?> {
         emitProgress(
             taskId = taskId,
-            progress = 0.07,
+            progress = 0.08,
             stage = "fetching",
-            message = "Consultando enlace ${if (platform == "tiktok") "TikTok" else "YouTube"}...",
+            message = "Obteniendo metadatos de YouTube...",
         )
 
-        // Primary attempt requests thumbnail download without yt-dlp's brittle
-        // --convert-thumbnails step; we normalize WebP/PNG -> JPG natively via BitmapFactory.
-        val primaryRequest = buildYtDlpRequest(
+        // Attempt 1: android_vr + tv + default clients with bestaudio/best.
+        val attempt1Request = buildYouTubeRequest(
             url = url,
             format = format,
             outputTemplate = outputTemplate,
+            playerClients = "android_vr,tv,default",
+            formatSelector = "bestaudio/best",
             includeThumbnail = true,
+            rmCacheDir = false,
         )
 
-        var primaryError: Throwable? = null
-        try {
-            executeYtDlpRequest(taskId, primaryRequest)
-        } catch (e: Throwable) {
-            primaryError = e
-            if (cancelledTasks.contains(taskId) || isCancellationMessage(e.message)) {
-                cleanupPrefixedFiles(outDir, safePrefix)
-                throw TaskCancelledException()
+        var lastError: Throwable? = null
+        var audioFile = runAttemptAndFindAudio(
+            taskId = taskId,
+            request = attempt1Request,
+            outDir = outDir,
+            safePrefix = safePrefix,
+            format = format,
+            platform = "youtube",
+            onError = { lastError = it },
+        )
+
+        val err1Text = lastError?.let { formatThrowable(it) }.orEmpty()
+        val needsYouTubeFallback = audioFile == null && lastError != null
+
+        // Attempt 2: --rm-cache-dir + ios/android_sdkless/tv_embedded + bestaudio[ext=m4a]/bestaudio/best
+        if (needsYouTubeFallback && !cancelledTasks.contains(taskId)) {
+            cleanupPrefixedFiles(outDir, safePrefix)
+            val reasonLabel = if (isYouTube403OrSabrError(err1Text)) {
+                "YouTube 403/SABR detectado · cambiando cliente..."
+            } else {
+                "Reintentando YouTube con cliente alternativo..."
             }
-            Log.w(
-                TAG,
-                "Primary yt-dlp extraction threw (${formatThrowable(e)}); checking partial outputs/fallback",
-            )
-        }
-
-        if (cancelledTasks.contains(taskId)) {
-            cleanupPrefixedFiles(outDir, safePrefix)
-            throw TaskCancelledException()
-        }
-
-        // Fault-tolerant thumbnail handling: if audio was already generated despite a
-        // thumbnail error, keep it. Otherwise retry once cleanly without thumbnail flags.
-        var audioFile = findExtractedAudioFile(outDir, safePrefix, format)
-        if (audioFile == null && primaryError != null) {
-            cleanupPrefixedFiles(outDir, safePrefix)
             emitProgress(
                 taskId = taskId,
-                progress = 0.08,
+                progress = 0.12,
                 stage = "fetching",
-                message = "Reintentando extracción de audio (sin miniatura)...",
+                message = reasonLabel,
             )
-            val fallbackRequest = buildYtDlpRequest(
+
+            val attempt2Request = buildYouTubeRequest(
                 url = url,
                 format = format,
                 outputTemplate = outputTemplate,
-                includeThumbnail = false,
+                playerClients = "ios,android_sdkless,tv_embedded",
+                formatSelector = "bestaudio[ext=m4a]/bestaudio/best",
+                includeThumbnail = !isThumbnailRelatedError(err1Text),
+                rmCacheDir = true,
             )
-            try {
-                executeYtDlpRequest(taskId, fallbackRequest)
-            } catch (fallbackError: Throwable) {
-                cleanupPrefixedFiles(outDir, safePrefix)
-                throw IllegalStateException(
-                    "No se pudo extraer audio desde URL: ${formatThrowable(fallbackError)}",
-                    fallbackError,
-                )
-            }
-            audioFile = findExtractedAudioFile(outDir, safePrefix, format)
+
+            audioFile = runAttemptAndFindAudio(
+                taskId = taskId,
+                request = attempt2Request,
+                outDir = outDir,
+                safePrefix = safePrefix,
+                format = format,
+                platform = "youtube",
+                onError = { lastError = it },
+            )
+        }
+
+        val err2Text = lastError?.let { formatThrowable(it) }.orEmpty()
+        val isOutdatedBinary = err1Text.contains("older than 90 days", ignoreCase = true) ||
+            err2Text.contains("older than 90 days", ignoreCase = true)
+
+        // Emergency auto-update (at most once per session) if outdated or attempt 2 failed.
+        if (audioFile == null &&
+            !cancelledTasks.contains(taskId) &&
+            !hasAutoUpdatedYtDlpInSession &&
+            (isOutdatedBinary || lastError != null)
+        ) {
+            hasAutoUpdatedYtDlpInSession = true
+            cleanupPrefixedFiles(outDir, safePrefix)
+            emitProgress(
+                taskId = taskId,
+                progress = 0.10,
+                stage = "fetching",
+                message = "Actualizando motor yt-dlp para YouTube...",
+            )
+
+            val updateStatus = updateYtDlpInternal()
+            Log.i(TAG, "Emergency YouTube yt-dlp auto-update status: $updateStatus")
+            checkNotCancelled(taskId)
+
+            emitProgress(
+                taskId = taskId,
+                progress = 0.14,
+                stage = "fetching",
+                message = "Reintentando extracción tras actualizar yt-dlp...",
+            )
+
+            val attempt3Request = buildYouTubeRequest(
+                url = url,
+                format = format,
+                outputTemplate = outputTemplate,
+                playerClients = "android_vr,ios,tv,default",
+                formatSelector = "bestaudio[ext=m4a]/bestaudio/best",
+                includeThumbnail = false,
+                rmCacheDir = true,
+            )
+
+            audioFile = runAttemptAndFindAudio(
+                taskId = taskId,
+                request = attempt3Request,
+                outDir = outDir,
+                safePrefix = safePrefix,
+                format = format,
+                platform = "youtube",
+                onError = { lastError = it },
+            )
         }
 
         if (cancelledTasks.contains(taskId)) {
@@ -492,10 +621,137 @@ class DarkEtherExtractorEngine(
 
         val finalAudioFile = audioFile
             ?: throw IllegalStateException(
-                "yt-dlp finalizó sin generar archivo de audio válido." +
-                    (primaryError?.let { " Detalle: ${formatThrowable(it)}" } ?: ""),
+                "No se pudo extraer audio de YouTube: " +
+                    (lastError?.let { formatThrowable(it) } ?: "sin archivo generado"),
+                lastError,
             )
 
+        return finalizeExtractedUrlTrack(
+            taskId = taskId,
+            url = url,
+            platform = "youtube",
+            outDir = outDir,
+            safePrefix = safePrefix,
+            audioFile = finalAudioFile,
+        )
+    }
+
+    private suspend fun extractFromTikTokInternal(
+        taskId: String,
+        url: String,
+        outDir: File,
+        safePrefix: String,
+        outputTemplate: String,
+        format: String,
+    ): Map<String, Any?> {
+        emitProgress(
+            taskId = taskId,
+            progress = 0.08,
+            stage = "fetching",
+            message = "Obteniendo metadatos de TikTok...",
+        )
+
+        val primaryRequest = buildTikTokRequest(
+            url = url,
+            format = format,
+            outputTemplate = outputTemplate,
+            includeThumbnail = true,
+        )
+
+        var lastError: Throwable? = null
+        var audioFile = runAttemptAndFindAudio(
+            taskId = taskId,
+            request = primaryRequest,
+            outDir = outDir,
+            safePrefix = safePrefix,
+            format = format,
+            platform = "tiktok",
+            onError = { lastError = it },
+        )
+
+        if (audioFile == null && lastError != null && !cancelledTasks.contains(taskId)) {
+            cleanupPrefixedFiles(outDir, safePrefix)
+            emitProgress(
+                taskId = taskId,
+                progress = 0.10,
+                stage = "fetching",
+                message = "Reintentando extracción de audio (sin miniatura)...",
+            )
+            val fallbackRequest = buildTikTokRequest(
+                url = url,
+                format = format,
+                outputTemplate = outputTemplate,
+                includeThumbnail = false,
+            )
+            audioFile = runAttemptAndFindAudio(
+                taskId = taskId,
+                request = fallbackRequest,
+                outDir = outDir,
+                safePrefix = safePrefix,
+                format = format,
+                platform = "tiktok",
+                onError = { lastError = it },
+            )
+        }
+
+        if (cancelledTasks.contains(taskId)) {
+            cleanupPrefixedFiles(outDir, safePrefix)
+            throw TaskCancelledException()
+        }
+
+        val finalAudioFile = audioFile
+            ?: throw IllegalStateException(
+                "No se pudo extraer audio de TikTok: " +
+                    (lastError?.let { formatThrowable(it) } ?: "sin archivo generado"),
+                lastError,
+            )
+
+        return finalizeExtractedUrlTrack(
+            taskId = taskId,
+            url = url,
+            platform = "tiktok",
+            outDir = outDir,
+            safePrefix = safePrefix,
+            audioFile = finalAudioFile,
+        )
+    }
+
+    private fun runAttemptAndFindAudio(
+        taskId: String,
+        request: YoutubeDLRequest,
+        outDir: File,
+        safePrefix: String,
+        format: String,
+        platform: String,
+        onError: (Throwable) -> Unit,
+    ): File? {
+        try {
+            executeYtDlpRequest(taskId, request, platform)
+        } catch (e: Throwable) {
+            if (cancelledTasks.contains(taskId) || isCancellationMessage(e.message)) {
+                cleanupPrefixedFiles(outDir, safePrefix)
+                throw TaskCancelledException()
+            }
+            Log.w(TAG, "yt-dlp attempt failed ($platform): ${formatThrowable(e)}")
+            onError(e)
+        }
+
+        if (cancelledTasks.contains(taskId)) {
+            cleanupPrefixedFiles(outDir, safePrefix)
+            throw TaskCancelledException()
+        }
+
+        return findExtractedAudioFile(outDir, safePrefix, format)
+    }
+
+    private fun finalizeExtractedUrlTrack(
+        taskId: String,
+        url: String,
+        platform: String,
+        outDir: File,
+        safePrefix: String,
+        audioFile: File,
+    ): Map<String, Any?> {
         val infoJsonFile = File(outDir, "$safePrefix.info.json")
         val metadata = parseInfoJson(infoJsonFile)
         if (infoJsonFile.exists()) {
@@ -503,12 +759,20 @@ class DarkEtherExtractorEngine(
         }
 
         val rawArtworkFile = findExtractedArtworkFile(outDir, safePrefix)
-        val artworkFile = rawArtworkFile?.let { normalizeArtworkToJpg(it, File(outDir, "$safePrefix.jpg")) }
-        val probeMetadata = readMediaMetadata(finalAudioFile)
+        val artworkFile = rawArtworkFile?.let {
+            emitProgress(
+                taskId = taskId,
+                progress = 0.96,
+                stage = "converting",
+                message = "Procesando carátula...",
+            )
+            normalizeArtworkToJpg(it, File(outDir, "$safePrefix.jpg"))
+        }
+        val probeMetadata = readMediaMetadata(audioFile)
 
         val resolvedTitle = metadata.title
             .ifBlank { probeMetadata.title }
-            .ifBlank { cleanFilenameTitle(finalAudioFile.nameWithoutExtension) }
+            .ifBlank { cleanFilenameTitle(audioFile.nameWithoutExtension) }
         val resolvedArtist = metadata.artist.ifBlank { probeMetadata.artist }
         val resolvedDurationMs = if (metadata.durationMs > 0L) {
             metadata.durationMs
@@ -524,8 +788,8 @@ class DarkEtherExtractorEngine(
             message = "Extracción completada",
         )
 
-        mapOf(
-            "filePath" to finalAudioFile.absolutePath,
+        return mapOf(
+            "filePath" to audioFile.absolutePath,
             "title" to resolvedTitle,
             "artist" to resolvedArtist,
             "durationMs" to resolvedDurationMs,
@@ -535,13 +799,50 @@ class DarkEtherExtractorEngine(
         )
     }
 
-    private fun buildYtDlpRequest(
+    private fun buildYouTubeRequest(
+        url: String,
+        format: String,
+        outputTemplate: String,
+        playerClients: String,
+        formatSelector: String,
+        includeThumbnail: Boolean,
+        rmCacheDir: Boolean,
+    ): YoutubeDLRequest {
+        return YoutubeDLRequest(url).apply {
+            addOption("--newline")
+            addOption("--progress")
+            addOption("--no-update")
+            addOption("--force-ipv4")
+            if (rmCacheDir) {
+                addOption("--rm-cache-dir")
+            }
+            addOption("--extractor-args", "youtube:player_client=$playerClients")
+            addOption("-x")
+            addOption("--audio-format", format)
+            addOption("--audio-quality", "0")
+            addOption("-f", formatSelector)
+            addOption("--socket-timeout", SOCKET_TIMEOUT_SECONDS)
+            addOption("--retries", NETWORK_RETRIES)
+            addOption("--fragment-retries", NETWORK_RETRIES)
+            addOption("--no-playlist")
+            addOption("--no-mtime")
+            addOption("--write-info-json")
+            if (includeThumbnail) {
+                addOption("--write-thumbnail")
+            }
+            addOption("-o", outputTemplate)
+        }
+    }
+
+    private fun buildTikTokRequest(
         url: String,
         format: String,
         outputTemplate: String,
         includeThumbnail: Boolean,
     ): YoutubeDLRequest {
         return YoutubeDLRequest(url).apply {
+            addOption("--newline")
+            addOption("--progress")
             addOption("-x")
             addOption("--audio-format", format)
             addOption("--audio-quality", "0")
@@ -559,34 +860,112 @@ class DarkEtherExtractorEngine(
         }
     }
 
-    private fun executeYtDlpRequest(taskId: String, request: YoutubeDLRequest) {
-        var lastProgressEmitMs = 0L
+    private fun executeYtDlpRequest(
+        taskId: String,
+        request: YoutubeDLRequest,
+        platform: String,
+    ) {
+        var lastEmitMs = 0L
         var lastStage = "fetching"
+        var maxProgress = 0.08
+        var fetchSteps = 0
+
+        val platformName = if (platform == "youtube") "YouTube" else "TikTok"
 
         YoutubeDL.getInstance().execute(request, taskId) { progress, etaInSeconds, line ->
             if (cancelledTasks.contains(taskId)) return@execute
 
             val now = System.currentTimeMillis()
-            val stage = inferYtDlpStage(line, progress, lastStage)
-            val normalizedProgress = when {
-                stage == "converting" -> 0.90
-                progress >= 0f -> ((progress.toDouble() / 100.0).coerceIn(0.0, 1.0) * 0.85) + 0.05
-                else -> 0.08
+            val trimmed = line.trim()
+            val lower = trimmed.lowercase(Locale.ROOT)
+
+            val parsedUpdate: Triple<String, Double, String>? = when {
+                lower.contains("[thumbnailsconvertor]") ||
+                    lower.contains("writing video thumbnail") ||
+                    lower.contains("downloading video thumbnail") -> {
+                    Triple("converting", 0.95, "Procesando carátula...")
+                }
+                lower.contains("[extractaudio]") ||
+                    lower.contains("[fixupm4a]") ||
+                    lower.contains("[ffmpegextractaudio]") ||
+                    lower.contains("[ffmpeg") ||
+                    lower.contains("post-process") -> {
+                    val convProgress = if (lower.contains("[fixupm4a]")) 0.94 else 0.88
+                    Triple("converting", convProgress, "Convirtiendo audio...")
+                }
+                progress >= 0f || lower.contains("[download]") -> {
+                    val pct = extractDownloadPercent(progress, trimmed)
+                    if (pct != null) {
+                        val mapped = (0.20 + (pct / 100.0) * 0.62).coerceIn(0.20, 0.82)
+                        val roundedPct = pct.toInt().coerceIn(0, 100)
+                        Triple("downloading", mapped, "Descargando audio ($roundedPct%)...")
+                    } else if (lower.contains("destination:")) {
+                        Triple("downloading", 0.21, "Descargando audio...")
+                    } else {
+                        null
+                    }
+                }
+                lower.contains("[youtube]") ||
+                    lower.contains("[tiktok]") ||
+                    lower.contains("extracting url") ||
+                    lower.contains("downloading webpage") ||
+                    lower.contains("downloading tv") ||
+                    lower.contains("downloading android") ||
+                    lower.contains("downloading ios") ||
+                    lower.contains("downloading initial") -> {
+                    fetchSteps += 1
+                    val stepped = (0.08 + (fetchSteps * 0.025)).coerceAtMost(0.20)
+                    Triple("fetching", stepped, "Obteniendo metadatos de $platformName...")
+                }
+                else -> null
             }
 
+            if (parsedUpdate == null) return@execute
+
+            val (stage, rawProgress, message) = parsedUpdate
+            val effectiveProgress = rawProgress.coerceAtLeast(maxProgress).coerceIn(0.05, 0.99)
             val stageChanged = stage != lastStage
-            if (stageChanged || now - lastProgressEmitMs >= 150L) {
+            val progressMoved = (effectiveProgress - maxProgress) >= 0.01
+
+            if (stageChanged || (progressMoved && now - lastEmitMs >= DOWNLOAD_EMIT_THROTTLE_MS)) {
                 lastStage = stage
-                lastProgressEmitMs = now
+                maxProgress = effectiveProgress
+                lastEmitMs = now
                 emitProgress(
                     taskId = taskId,
-                    progress = normalizedProgress.coerceIn(0.05, 0.99),
+                    progress = effectiveProgress,
                     stage = stage,
-                    etaSeconds = if (etaInSeconds >= 0L) etaInSeconds.toInt() else null,
-                    message = line.takeIf { it.isNotBlank() }?.take(160),
+                    etaSeconds = if (etaInSeconds >= 0L && stage == "downloading") {
+                        etaInSeconds.toInt()
+                    } else {
+                        null
+                    },
+                    message = message,
                 )
             }
         }
+    }
+
+    private fun extractDownloadPercent(callbackProgress: Float, line: String): Double? {
+        if (callbackProgress >= 0f) {
+            return callbackProgress.toDouble().coerceIn(0.0, 100.0)
+        }
+        val match = DOWNLOAD_PERCENT_REGEX.find(line) ?: return null
+        return match.groupValues[1].toDoubleOrNull()?.coerceIn(0.0, 100.0)
+    }
+
+    private fun isYouTube403OrSabrError(errorText: String): Boolean {
+        val lower = errorText.lowercase(Locale.ROOT)
+        return lower.contains("403") ||
+            lower.contains("sabr") ||
+            lower.contains("missing a url") ||
+            lower.contains("unable to download video data") ||
+            lower.contains("requested format is not available")
+    }
+
+    private fun isThumbnailRelatedError(errorText: String): Boolean {
+        val lower = errorText.lowercase(Locale.ROOT)
+        return lower.contains("thumbnail") || lower.contains("webp")
     }
 
     private suspend fun extractFromLocalVideoInternal(
@@ -752,9 +1131,150 @@ class DarkEtherExtractorEngine(
     }
 
     /**
-     * Remuxes an AAC audio track directly from a local MP4/MOV container into an
-     * M4A file using Android's native [MediaExtractor] and [MediaMuxer].
+     * Scans compressed packet sizes via Android [MediaExtractor] (without audio
+     * decoding or `RECORD_AUDIO`) to build a normalized `0.0..1.0` energy curve.
+     *
+     * Returns an empty list for constant-bitrate (CBR) files with near-zero
+     * variance or on read failures so Flutter seamlessly uses its harmonic rhythm curve.
      */
+    private suspend fun analyzeAudioEnvelopeInternal(
+        filePath: String,
+        buckets: Int,
+    ): List<Double> = withContext(Dispatchers.IO) {
+        val file = File(filePath)
+        if (!file.exists() || !file.isFile || file.length() == 0L) {
+            return@withContext emptyList()
+        }
+
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(file.absolutePath)
+            var audioTrackIndex = -1
+            var durationUs = 0L
+
+            for (index in 0 until extractor.trackCount) {
+                val trackFormat = extractor.getTrackFormat(index)
+                val mime = trackFormat.getString(MediaFormat.KEY_MIME)
+                if (mime != null && mime.startsWith("audio/")) {
+                    audioTrackIndex = index
+                    if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                        durationUs = trackFormat.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(0L)
+                    }
+                    break
+                }
+            }
+
+            if (audioTrackIndex < 0) return@withContext emptyList()
+            extractor.selectTrack(audioTrackIndex)
+
+            val bucketSums = DoubleArray(buckets)
+            val bucketCounts = IntArray(buckets)
+            var totalSamples = 0
+            val fallbackSizes = if (durationUs <= 0L) ArrayList<Long>(2048) else null
+
+            while (totalSamples < 120_000) {
+                val sampleSize = extractor.sampleSize
+                if (sampleSize < 0) break
+
+                val sampleTimeUs = extractor.sampleTime
+                if (durationUs > 0L && sampleTimeUs >= 0L) {
+                    val bucketIdx = ((sampleTimeUs.toDouble() / durationUs.toDouble()) * buckets)
+                        .toInt()
+                        .coerceIn(0, buckets - 1)
+                    bucketSums[bucketIdx] += sampleSize.toDouble()
+                    bucketCounts[bucketIdx] += 1
+                } else {
+                    fallbackSizes?.add(sampleSize)
+                }
+
+                totalSamples += 1
+                if (!extractor.advance()) break
+            }
+
+            if (fallbackSizes != null && fallbackSizes.isNotEmpty()) {
+                val total = fallbackSizes.size
+                for (i in 0 until total) {
+                    val bucketIdx = ((i.toDouble() / total.toDouble()) * buckets)
+                        .toInt()
+                        .coerceIn(0, buckets - 1)
+                    bucketSums[bucketIdx] += fallbackSizes[i].toDouble()
+                    bucketCounts[bucketIdx] += 1
+                }
+            }
+
+            if (totalSamples < 8) return@withContext emptyList()
+
+            val raw = DoubleArray(buckets)
+            var populated = 0
+            for (i in 0 until buckets) {
+                if (bucketCounts[i] > 0) {
+                    raw[i] = bucketSums[i] / bucketCounts[i].toDouble()
+                    populated += 1
+                } else {
+                    raw[i] = -1.0
+                }
+            }
+            if (populated < 4) return@withContext emptyList()
+
+            // Fill empty buckets via nearest valid neighbor.
+            var lastKnown = raw.firstOrNull { it >= 0.0 } ?: return@withContext emptyList()
+            for (i in 0 until buckets) {
+                if (raw[i] >= 0.0) {
+                    lastKnown = raw[i]
+                } else {
+                    raw[i] = lastKnown
+                }
+            }
+
+            val mean = raw.average()
+            if (mean <= 0.0) return@withContext emptyList()
+
+            var varianceSum = 0.0
+            for (v in raw) {
+                val diff = v - mean
+                varianceSum += diff * diff
+            }
+            val stdDev = sqrt(varianceSum / buckets.toDouble())
+            val coeffVariation = stdDev / mean
+
+            // Reject CBR / flat files where packet sizes carry no musical dynamics.
+            if (coeffVariation < 0.018) {
+                return@withContext emptyList()
+            }
+
+            val sorted = raw.sortedArray()
+            val lowBound = sorted[(buckets * 0.05).toInt().coerceIn(0, buckets - 1)]
+            val highBound = sorted[(buckets * 0.96).toInt().coerceIn(0, buckets - 1)]
+            val span = highBound - lowBound
+            if (span <= 1e-6) {
+                return@withContext emptyList()
+            }
+
+            val normalized = DoubleArray(buckets) { i ->
+                val linear = ((raw[i] - lowBound) / span).coerceIn(0.0, 1.0)
+                // Slight contrast shaping for crisp rhythmic pulse.
+                linear.pow(0.85).coerceIn(0.0, 1.0)
+            }
+
+            // Light 3-tap smoothing so transitions feel organic.
+            List(buckets) { i ->
+                val prev = normalized[(i - 1).coerceAtLeast(0)]
+                val curr = normalized[i]
+                val next = normalized[(i + 1).coerceAtMost(buckets - 1)]
+                ((prev * 0.2) + (curr * 0.6) + (next * 0.2)).coerceIn(0.0, 1.0)
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Audio envelope analysis skipped: ${formatThrowable(e)}")
+            emptyList()
+        } finally {
+            try {
+                extractor.release()
+            } catch (_: Throwable) {
+                // Ignore release errors.
+            }
+        }
+    }
+
     private fun extractAacWithMediaMuxer(
         taskId: String,
         inputFile: File,
@@ -1006,7 +1526,6 @@ class DarkEtherExtractorEngine(
         val filesBase = File(appContext.filesDir, "youtubedl-android")
 
         val candidates = listOf(
-            // Primary W^X-compliant executable in youtubedl-android 0.18.1 (Android 10+).
             File(nativeLibDir, "libffmpeg.so"),
             File(noBackupBase, "packages/ffmpeg/usr/bin/ffmpeg"),
             File(filesBase, "packages/ffmpeg/usr/bin/ffmpeg"),
@@ -1071,10 +1590,6 @@ class DarkEtherExtractorEngine(
         }
     }
 
-    /**
-     * Converts downloaded WebP/PNG thumbnails into a standard JPEG natively via
-     * [BitmapFactory], avoiding fragile FFmpeg thumbnail post-processing failures.
-     */
     private fun normalizeArtworkToJpg(sourceFile: File, targetJpgFile: File): File? {
         if (!sourceFile.exists() || sourceFile.length() == 0L) return null
         val ext = sourceFile.extension.lowercase(Locale.ROOT)
@@ -1266,18 +1781,6 @@ class DarkEtherExtractorEngine(
             .replace(Regex("\\s+"), " ")
             .trim()
             .ifBlank { "Untitled" }
-    }
-
-    private fun inferYtDlpStage(line: String, progress: Float, previousStage: String): String {
-        val lower = line.lowercase(Locale.ROOT)
-        return when {
-            lower.contains("[extractaudio]") ||
-                lower.contains("[ffmpeg") ||
-                lower.contains("[thumbnailsconvertor]") ||
-                lower.contains("post-process") -> "converting"
-            progress >= 0f || lower.contains("[download]") -> "downloading"
-            else -> previousStage
-        }
     }
 
     private fun parseFfmpegTimeMs(line: String): Long? {

@@ -396,38 +396,72 @@ class ImporterQueueNotifier extends Notifier<ImporterQueueState> {
 }
 
 class YtDlpUpdateNotifier extends Notifier<YtDlpUpdateState> {
-  @override
-  YtDlpUpdateState build() => const YtDlpUpdateState();
+  bool _disposed = false;
 
-  /// Checks and updates the on-device `yt-dlp` binary, returning the raw status.
+  @override
+  YtDlpUpdateState build() {
+    _disposed = false;
+    ref.onDispose(() {
+      _disposed = true;
+    });
+    unawaited(_loadInstalledVersion());
+    return const YtDlpUpdateState();
+  }
+
+  Future<void> _loadInstalledVersion() async {
+    final version = await _readInstalledVersion();
+    if (_disposed || version == null) return;
+    state = state.copyWith(installedVersion: version);
+  }
+
+  Future<String?> _readInstalledVersion() async {
+    final gateway = ref.read(extractorGatewayProvider);
+    if (gateway is KotlinExtractorGateway) {
+      return gateway.getYtDlpVersion();
+    }
+    return null;
+  }
+
+  /// Checks and updates the on-device `yt-dlp` binary (NIGHTLY -> STABLE),
+  /// refreshing [YtDlpUpdateState.installedVersion] afterwards.
   Future<String> checkAndUpdate() async {
     if (state.isUpdating) return YtDlpUpdateResult.alreadyUpToDate;
 
     state = state.copyWith(
       status: YtDlpUpdateStatus.updating,
-      message: 'Checking for yt-dlp updates...',
+      message: 'Actualizando motor yt-dlp (canal nightly)...',
     );
 
     final result = await ref.read(extractorGatewayProvider).updateYtDlp();
+    final version = await _readInstalledVersion() ?? state.installedVersion;
     final checkedAt = DateTime.now().toUtc();
 
-    state = switch (result) {
-      YtDlpUpdateResult.updated => YtDlpUpdateState(
-          status: YtDlpUpdateStatus.updated,
-          message: 'yt-dlp updated successfully.',
-          lastCheckedAt: checkedAt,
-        ),
-      YtDlpUpdateResult.alreadyUpToDate => YtDlpUpdateState(
-          status: YtDlpUpdateStatus.alreadyUpToDate,
-          message: 'yt-dlp is already up to date.',
-          lastCheckedAt: checkedAt,
-        ),
-      _ => YtDlpUpdateState(
-          status: YtDlpUpdateStatus.error,
-          message: 'Unable to update yt-dlp.',
-          lastCheckedAt: checkedAt,
-        ),
-    };
+    if (!_disposed) {
+      state = switch (result) {
+        YtDlpUpdateResult.updated => YtDlpUpdateState(
+            status: YtDlpUpdateStatus.updated,
+            message: version != null
+                ? 'yt-dlp actualizado correctamente ($version).'
+                : 'yt-dlp actualizado correctamente.',
+            installedVersion: version,
+            lastCheckedAt: checkedAt,
+          ),
+        YtDlpUpdateResult.alreadyUpToDate => YtDlpUpdateState(
+            status: YtDlpUpdateStatus.alreadyUpToDate,
+            message: version != null
+                ? 'yt-dlp ya está actualizado ($version).'
+                : 'yt-dlp ya está en la última versión.',
+            installedVersion: version,
+            lastCheckedAt: checkedAt,
+          ),
+        _ => YtDlpUpdateState(
+            status: YtDlpUpdateStatus.error,
+            message: 'No se pudo actualizar yt-dlp. Verifica tu conexión.',
+            installedVersion: version,
+            lastCheckedAt: checkedAt,
+          ),
+      };
+    }
 
     return result;
   }

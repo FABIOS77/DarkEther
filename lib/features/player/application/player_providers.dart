@@ -1,10 +1,7 @@
-import 'dart:async';
 import 'dart:ui' show Color;
 
 import 'package:audio_service/audio_service.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:darkether/app/di.dart';
 import 'package:darkether/core/contracts/audio_engine_controller.dart';
@@ -13,28 +10,26 @@ import 'package:darkether/core/models/track.dart';
 import 'package:darkether/core/storage/media_path_resolver.dart';
 import 'package:darkether/core/theme/dark_ether_theme.dart';
 import 'package:darkether/features/player/data/artwork_color_extractor.dart';
+import 'package:darkether/features/player/data/audio_envelope_analyzer.dart';
 import 'package:darkether/features/player/data/audio_player_backend.dart';
 import 'package:darkether/features/player/data/audio_session_gateway.dart';
 import 'package:darkether/features/player/data/dark_ether_audio_engine_controller.dart';
 import 'package:darkether/features/player/data/dark_ether_audio_handler.dart';
 import 'package:darkether/features/player/data/dark_ether_audio_service_config.dart';
-import 'package:darkether/features/player/data/hyper_island_bridge.dart';
 import 'package:darkether/features/player/data/sqlite_player_track_repository.dart';
 import 'package:darkether/features/player/domain/player_track_repository.dart';
 
 export 'package:darkether/features/player/application/xiaomi_battery_optimization_helper.dart';
-export 'package:darkether/features/player/data/hyper_island_bridge.dart';
+export 'package:darkether/features/player/data/audio_envelope_analyzer.dart';
 
 /// Bootstraps the production [DarkEtherAudioHandler] via `AudioService.init`
-/// using [DarkEtherAudioServiceConfig] and `AudioSessionConfiguration.music()`,
-/// plus the optional Xiaomi HyperIsland Focus API bridge.
+/// using [DarkEtherAudioServiceConfig] and `AudioSessionConfiguration.music()`.
 Future<DarkEtherAudioHandler> initDarkEtherAudioHandler({
   required MediaPathResolver pathResolver,
   required DarkEtherDatabase database,
   bool androidStopForegroundOnPause = false,
   bool? androidNotificationOngoing,
   bool initialAutoPlayEnabled = true,
-  HyperIslandGateway? hyperIslandGateway,
 }) async {
   final sessionGateway = await SystemAudioSessionGateway.create();
   final playerBackend = JustAudioPlayerBackend();
@@ -42,11 +37,6 @@ Future<DarkEtherAudioHandler> initDarkEtherAudioHandler({
   final artworkColorExtractor = ArtworkColorExtractor(
     pathResolver: pathResolver,
   );
-  final hyperIslandSync = HyperIslandPlaybackSync(
-    gateway: hyperIslandGateway ?? const MethodChannelHyperIslandGateway(),
-    pathResolver: pathResolver,
-  );
-  await hyperIslandSync.initialize();
 
   final handler = await AudioService.init<DarkEtherAudioHandler>(
     builder: () => DarkEtherAudioHandler(
@@ -55,7 +45,6 @@ Future<DarkEtherAudioHandler> initDarkEtherAudioHandler({
       pathResolver: pathResolver,
       trackRepository: trackRepository,
       artworkColorExtractor: artworkColorExtractor,
-      hyperIslandSync: hyperIslandSync,
       initialAutoPlayEnabled: initialAutoPlayEnabled,
     ),
     config: DarkEtherAudioServiceConfig.build(
@@ -68,96 +57,23 @@ Future<DarkEtherAudioHandler> initDarkEtherAudioHandler({
   return handler;
 }
 
-/// Provides the native Xiaomi HyperIsland MethodChannel gateway.
-final hyperIslandGatewayProvider = Provider<HyperIslandGateway>((ref) {
-  return const MethodChannelHyperIslandGateway();
+/// Provides the native/cached [AudioEnvelopeAnalyzer] used by
+/// `EtherReactiveArtworkFrame` for zero-permission rhythm reactivity.
+final audioEnvelopeAnalyzerProvider = Provider<AudioEnvelopeAnalyzer>((ref) {
+  final pathResolver = ref.watch(mediaPathResolverProvider);
+  return AudioEnvelopeAnalyzer(pathResolver: pathResolver);
 });
 
-/// Loader for [SharedPreferences] used by [hyperIslandSettingsProvider].
-final hyperIslandPrefsLoaderProvider =
-    Provider<Future<SharedPreferences> Function()>(
-  (ref) => SharedPreferences.getInstance,
-);
-
-/// Settings state for the experimental Xiaomi HyperIsland Focus API toggle.
-@immutable
-class HyperIslandSettingsState {
-  const HyperIslandSettingsState({
-    required this.isEnabled,
-    required this.deviceInfo,
-    this.hasExplicitPreference = false,
-  });
-
-  final bool isEnabled;
-  final HyperIslandDeviceInfo deviceInfo;
-  final bool hasExplicitPreference;
-
-  HyperIslandSettingsState copyWith({
-    bool? isEnabled,
-    HyperIslandDeviceInfo? deviceInfo,
-    bool? hasExplicitPreference,
-  }) {
-    return HyperIslandSettingsState(
-      isEnabled: isEnabled ?? this.isEnabled,
-      deviceInfo: deviceInfo ?? this.deviceInfo,
-      hasExplicitPreference:
-          hasExplicitPreference ?? this.hasExplicitPreference,
-    );
-  }
-}
-
-/// Manual Riverpod 3 [AsyncNotifier] managing the experimental Xiaomi
-/// HyperIsland Focus API preference (defaults to `true` on Xiaomi devices).
-class HyperIslandSettingsNotifier
-    extends AsyncNotifier<HyperIslandSettingsState> {
-  @override
-  FutureOr<HyperIslandSettingsState> build() async {
-    final gateway = ref.watch(hyperIslandGatewayProvider);
-    final prefsLoader = ref.watch(hyperIslandPrefsLoaderProvider);
-
-    final deviceInfo = await gateway.detectDevice();
-    final prefs = await prefsLoader();
-    final stored = prefs.getBool(HyperIslandPlaybackSync.enabledPrefKey);
-
-    return HyperIslandSettingsState(
-      isEnabled: stored ?? deviceInfo.isXiaomi,
-      deviceInfo: deviceInfo,
-      hasExplicitPreference: stored != null,
-    );
-  }
-
-  /// Persists the toggle state and updates the live audio handler's HyperIsland sync.
-  Future<void> setEnabled(bool enabled) async {
-    final current = state.asData?.value ??
-        const HyperIslandSettingsState(
-          isEnabled: false,
-          deviceInfo: HyperIslandDeviceInfo.unsupported,
-        );
-
-    state = AsyncData<HyperIslandSettingsState>(
-      current.copyWith(isEnabled: enabled, hasExplicitPreference: true),
-    );
-
-    final prefs = await ref.read(hyperIslandPrefsLoaderProvider)();
-    await prefs.setBool(HyperIslandPlaybackSync.enabledPrefKey, enabled);
-
-    try {
-      final handler = ref.read(darkEtherAudioHandlerProvider);
-      await handler.hyperIslandSync?.setEnabled(enabled);
-    } catch (_) {
-      // Safe fallback when handler isn't mounted (e.g., isolated widget tests).
-      if (!enabled) {
-        await ref.read(hyperIslandGatewayProvider).dismissPlaybackIsland();
-      }
-    }
-  }
-}
-
-/// Manual Riverpod 3 provider for the Xiaomi HyperIsland experimental toggle.
-final hyperIslandSettingsProvider = AsyncNotifierProvider<
-    HyperIslandSettingsNotifier, HyperIslandSettingsState>(
-  HyperIslandSettingsNotifier.new,
-);
+/// Cached normalized 96-bucket audio energy envelope for a given [Track].
+///
+/// Returns an empty list for CBR tracks or on unsupported platforms so the UI
+/// seamlessly uses its rhythmic harmonic curve synchronized with `positionStream`.
+final trackAudioEnvelopeProvider =
+    FutureProvider.family<List<double>, Track?>((ref, track) async {
+  if (track == null) return const <double>[];
+  final analyzer = ref.watch(audioEnvelopeAnalyzerProvider);
+  return analyzer.getEnvelope(track);
+});
 
 /// Provides the SQLite-backed [PlayerTrackRepository] used for smart auto-play
 /// genre/category continuation and play count updates.

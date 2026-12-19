@@ -58,6 +58,19 @@ class KotlinExtractorGateway implements ExtractorGateway {
     }
   }
 
+  /// Reads the currently installed `yt-dlp` binary version (e.g. `2026.xx.xx`),
+  /// or returns `null` if unavailable.
+  Future<String?> getYtDlpVersion() async {
+    try {
+      final version =
+          await _methodChannel.invokeMethod<String>('getYtDlpVersion');
+      final trimmed = version?.trim();
+      return (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   @override
   Future<ExtractedTrackDto> extractFromUrl({
     required String url,

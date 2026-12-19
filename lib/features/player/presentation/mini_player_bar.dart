@@ -9,6 +9,7 @@ import 'package:darkether/core/theme/dark_ether_theme.dart';
 import 'package:darkether/features/player/application/player_providers.dart';
 import 'package:darkether/features/player/presentation/full_screen_player_screen.dart';
 import 'package:darkether/shared/widgets/dark_ether_branding.dart';
+import 'package:darkether/shared/widgets/ether_reactive_artwork_frame.dart';
 import 'package:darkether/shared/widgets/playing_equalizer_indicator.dart';
 
 /// Persistent glassmorphic mini-player docked above bottom navigation.
@@ -44,9 +45,14 @@ class MiniPlayerBar extends ConsumerWidget {
             playbackState.position;
     final dominantColor = ref.watch(dominantArtworkColorProvider).asData?.value ??
         colors.primaryViolet;
+    final envelope = ref
+            .watch(trackAudioEnvelopeProvider(currentTrack))
+            .asData
+            ?.value ??
+        const <double>[];
 
-    final durationMs =
-        (playbackState.duration ?? currentTrack.duration).inMilliseconds;
+    final resolvedDuration = playbackState.duration ?? currentTrack.duration;
+    final durationMs = resolvedDuration.inMilliseconds;
     final progress = durationMs > 0
         ? (position.inMilliseconds / durationMs).clamp(0.0, 1.0)
         : 0.0;
@@ -103,12 +109,22 @@ class MiniPlayerBar extends ConsumerWidget {
                           children: <Widget>[
                             Hero(
                               tag: 'darkether_player_artwork_${currentTrack.id}',
-                              child: DarkEtherArtwork(
-                                size: artworkSize,
-                                relativePath: currentTrack.relativeArtworkPath,
-                                pathResolver: pathResolver,
+                              child: EtherReactiveArtworkFrame(
+                                isPlaying: playbackState.isPlaying,
+                                dominantColor: dominantColor,
+                                position: position,
+                                duration: resolvedDuration,
+                                envelope: envelope,
                                 borderRadius: 10,
-                                accentColor: dominantColor,
+                                compact: true,
+                                child: DarkEtherArtwork(
+                                  size: artworkSize,
+                                  relativePath:
+                                      currentTrack.relativeArtworkPath,
+                                  pathResolver: pathResolver,
+                                  borderRadius: 10,
+                                  accentColor: dominantColor,
+                                ),
                               ),
                             ),
                             SizedBox(width: compact ? 8 : 10),

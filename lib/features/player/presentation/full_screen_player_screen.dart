@@ -14,6 +14,7 @@ import 'package:darkether/features/player/presentation/player_queue_sheet.dart';
 import 'package:darkether/shared/widgets/dark_ether_branding.dart';
 import 'package:darkether/shared/widgets/dark_ether_responsive.dart';
 import 'package:darkether/shared/widgets/ether_aura_background.dart';
+import 'package:darkether/shared/widgets/ether_reactive_artwork_frame.dart';
 
 /// Full-screen DarkEther player with:
 /// - Controlled [EtherAuraBackground] (pauses on `!isPlaying` or background).
@@ -167,6 +168,11 @@ class _FullScreenPlayerScreenState
     final displayPositionMs = (_draggingSliderMs ??
             position.inMilliseconds.toDouble())
         .clamp(0.0, maxMs);
+    final envelope = ref
+            .watch(trackAudioEnvelopeProvider(currentTrack))
+            .asData
+            ?.value ??
+        const <double>[];
 
     final controller = ref.read(audioEngineControllerProvider);
 
@@ -192,6 +198,11 @@ class _FullScreenPlayerScreenState
                 activeIndex: activeIndex,
                 pathResolver: pathResolver,
                 dominantColor: dominantColor,
+                isPlaying: playbackState.isPlaying,
+                position: Duration(milliseconds: displayPositionMs.round()),
+                duration: totalDuration,
+                envelope: envelope,
+                compact: mode == DarkEtherLayoutMode.floatingCompact,
                 onPageChanged: (index) =>
                     _handlePageChanged(index, effectiveQueue, activeIndex),
               );
@@ -741,6 +752,11 @@ class _SwipeableArtworkPager extends StatelessWidget {
     required this.activeIndex,
     required this.pathResolver,
     required this.dominantColor,
+    required this.isPlaying,
+    required this.position,
+    required this.duration,
+    required this.envelope,
+    required this.compact,
     required this.onPageChanged,
   });
 
@@ -749,6 +765,11 @@ class _SwipeableArtworkPager extends StatelessWidget {
   final int activeIndex;
   final MediaPathResolver pathResolver;
   final Color dominantColor;
+  final bool isPlaying;
+  final Duration position;
+  final Duration duration;
+  final List<double> envelope;
+  final bool compact;
   final ValueChanged<int> onPageChanged;
 
   @override
@@ -761,41 +782,43 @@ class _SwipeableArtworkPager extends StatelessWidget {
       onPageChanged: onPageChanged,
       itemBuilder: (context, index) {
         final track = queue.isNotEmpty ? queue[index] : null;
+        final isActive = index == activeIndex;
         return LayoutBuilder(
           builder: (context, box) {
-            final side = box.biggest.shortestSide;
-            final artwork = DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(20),
-                boxShadow: <BoxShadow>[
-                  BoxShadow(
-                    color: dominantColor.withValues(alpha: 0.34),
-                    blurRadius: 24,
-                    spreadRadius: 2,
-                  ),
-                ],
-              ),
-              child: DarkEtherArtwork(
-                size: side,
-                relativePath: track?.relativeArtworkPath,
-                pathResolver: pathResolver,
-                borderRadius: 20,
-                accentColor: index == activeIndex
-                    ? colors.neonViolet
-                    : colors.surfaceBorder,
-                showFallbackBadge: true,
-              ),
+            final maxSide = box.biggest.shortestSide;
+            final haloMargin = compact ? 6.0 : 12.0;
+            final artworkSide = math.max(48.0, maxSide - haloMargin);
+            final radius = compact ? 14.0 : 20.0;
+
+            final rawArtwork = DarkEtherArtwork(
+              size: artworkSide,
+              relativePath: track?.relativeArtworkPath,
+              pathResolver: pathResolver,
+              borderRadius: radius,
+              accentColor: isActive ? colors.neonViolet : colors.surfaceBorder,
+              showFallbackBadge: true,
             );
 
-            if (track != null && index == activeIndex) {
+            final framedArtwork = EtherReactiveArtworkFrame(
+              isPlaying: isActive && isPlaying,
+              dominantColor: dominantColor,
+              position: position,
+              duration: duration,
+              envelope: isActive ? envelope : const <double>[],
+              borderRadius: radius,
+              compact: compact,
+              child: rawArtwork,
+            );
+
+            if (track != null && isActive) {
               return Center(
                 child: Hero(
                   tag: 'darkether_player_artwork_${track.id}',
-                  child: artwork,
+                  child: framedArtwork,
                 ),
               );
             }
-            return Center(child: artwork);
+            return Center(child: framedArtwork);
           },
         );
       },

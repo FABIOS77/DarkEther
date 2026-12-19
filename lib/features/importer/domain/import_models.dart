@@ -257,11 +257,13 @@ class YtDlpUpdateState {
   const YtDlpUpdateState({
     this.status = YtDlpUpdateStatus.idle,
     this.message,
+    this.installedVersion,
     this.lastCheckedAt,
   });
 
   final YtDlpUpdateStatus status;
   final String? message;
+  final String? installedVersion;
   final DateTime? lastCheckedAt;
 
   bool get isUpdating => status == YtDlpUpdateStatus.updating;
@@ -270,11 +272,13 @@ class YtDlpUpdateState {
     YtDlpUpdateStatus? status,
     String? message,
     bool clearMessage = false,
+    String? installedVersion,
     DateTime? lastCheckedAt,
   }) {
     return YtDlpUpdateState(
       status: status ?? this.status,
       message: clearMessage ? null : (message ?? this.message),
+      installedVersion: installedVersion ?? this.installedVersion,
       lastCheckedAt: lastCheckedAt ?? this.lastCheckedAt,
     );
   }
