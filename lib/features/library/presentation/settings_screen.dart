@@ -35,19 +35,24 @@ class SettingsScreen extends ConsumerWidget {
       builder: (context, constraints) {
         final mode = DarkEtherResponsive.modeFor(constraints);
         final compact = mode == DarkEtherLayoutMode.floatingCompact;
+        final isLandscape = mode == DarkEtherLayoutMode.splitLandscape;
         final pad = compact ? 10.0 : 16.0;
 
         return ListView(
-          padding: EdgeInsets.fromLTRB(pad, compact ? 10 : 14, pad, 28),
+          padding: EdgeInsets.fromLTRB(
+            pad,
+            compact ? 10 : 14,
+            pad,
+            compact ? 28 : (isLandscape ? 32 : 168),
+          ),
           children: <Widget>[
             Row(
               children: <Widget>[
-                DarkEtherBrandMark(
-                  size: compact ? 28 : 34,
-                  borderRadius: 9,
-                  showGlow: !compact,
+                DarkEtherSectionIcon(
+                  icon: Icons.settings_rounded,
+                  compact: compact,
                 ),
-                const SizedBox(width: 10),
+                SizedBox(width: compact ? 10 : 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -60,13 +65,15 @@ class SettingsScreen extends ConsumerWidget {
                             ? textTheme.titleLarge
                             : textTheme.headlineMedium,
                       ),
-                      if (!compact)
+                      if (!compact) ...<Widget>[
+                        const SizedBox(height: 2),
                         Text(
                           'Respaldo .darkether, Xiaomi HyperOS y versión',
-                          maxLines: 1,
+                          maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: textTheme.bodySmall,
                         ),
+                      ],
                     ],
                   ),
                 ),

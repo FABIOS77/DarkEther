@@ -1,3 +1,5 @@
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
 
 import 'package:darkether/core/theme/dark_ether_theme.dart';
@@ -28,8 +30,8 @@ enum DarkEtherTab {
 /// - [DarkEtherLayoutMode.splitLandscape]: left [NavigationRail] + main canvas.
 /// - [DarkEtherLayoutMode.floatingCompact]: ultra-compact bottom bar tuned for
 ///   Xiaomi floating windows (`280x440`) with zero `RenderFlex` overflow.
-/// - [DarkEtherLayoutMode.portraitStandard]: obsidian Material 3
-///   [NavigationBar] with persistent floating [miniPlayer] above it.
+/// - [DarkEtherLayoutMode.portraitStandard]: floating frosted-obsidian
+///   glass navigation dock harmonizing with the persistent [miniPlayer].
 class DarkEtherShell extends StatefulWidget {
   const DarkEtherShell({
     super.key,
@@ -166,38 +168,239 @@ class _DarkEtherShellState extends State<DarkEtherShell> {
               );
             }
 
-            return Column(
+            return Stack(
               children: <Widget>[
-                Expanded(child: activeContent),
-                if (widget.miniPlayer != null)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-                    child: widget.miniPlayer!,
-                  ),
-                DecoratedBox(
-                  decoration: BoxDecoration(
-                    border: Border(
-                      top: BorderSide(color: colors.surfaceBorder),
+                Positioned.fill(child: activeContent),
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: <Color>[
+                          colors.obsidianBg.withValues(alpha: 0.0),
+                          colors.obsidianBg.withValues(alpha: 0.72),
+                          colors.obsidianBg.withValues(alpha: 0.94),
+                        ],
+                        stops: const <double>[0.0, 0.45, 1.0],
+                      ),
                     ),
-                  ),
-                  child: NavigationBar(
-                    selectedIndex: _activeIndex,
-                    onDestinationSelected: _selectTab,
-                    height: 68,
-                    destinations: DarkEtherTab.values
-                        .map(
-                          (tab) => NavigationDestination(
-                            icon: Icon(tab.icon),
-                            selectedIcon: Icon(tab.selectedIcon),
-                            label: tab.label,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        if (widget.miniPlayer != null)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                            child: widget.miniPlayer!,
                           ),
-                        )
-                        .toList(growable: false),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                          child: _DarkEtherGlassNavDock(
+                            selectedIndex: _activeIndex,
+                            onDestinationSelected: _selectTab,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ],
             );
           },
+        ),
+      ),
+    );
+  }
+}
+
+class _DarkEtherGlassNavDock extends StatelessWidget {
+  const _DarkEtherGlassNavDock({
+    required this.selectedIndex,
+    required this.onDestinationSelected,
+  });
+
+  final int selectedIndex;
+  final ValueChanged<int> onDestinationSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.darkEtherColors;
+    const dockRadius = BorderRadius.all(Radius.circular(22));
+
+    return RepaintBoundary(
+      key: const Key('darkether_bottom_dock'),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: dockRadius,
+          boxShadow: <BoxShadow>[
+            BoxShadow(
+              color: colors.obsidianBg.withValues(alpha: 0.68),
+              blurRadius: 20,
+              offset: const Offset(0, 8),
+            ),
+            BoxShadow(
+              color: colors.primaryViolet.withValues(alpha: 0.14),
+              blurRadius: 16,
+              spreadRadius: -2,
+              offset: const Offset(0, 2),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: dockRadius,
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+            child: Container(
+              height: 66,
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: <Color>[
+                    colors.surfaceElevated.withValues(alpha: 0.9),
+                    colors.surfaceDark.withValues(alpha: 0.95),
+                  ],
+                ),
+                borderRadius: dockRadius,
+                border: Border.all(
+                  color: colors.surfaceBorder.withValues(alpha: 0.95),
+                  width: 1,
+                ),
+              ),
+              child: Row(
+                children: List<Widget>.generate(
+                  DarkEtherTab.values.length,
+                  (index) {
+                    final tab = DarkEtherTab.values[index];
+                    final isSelected = index == selectedIndex;
+
+                    return Expanded(
+                      child: Semantics(
+                        selected: isSelected,
+                        button: true,
+                        label: tab.label,
+                        child: Material(
+                          color: Colors.transparent,
+                          child: InkWell(
+                            key: Key('darkether_dock_item_${tab.name}'),
+                            borderRadius: BorderRadius.circular(16),
+                            splashColor:
+                                colors.neonViolet.withValues(alpha: 0.18),
+                            highlightColor:
+                                colors.primaryViolet.withValues(alpha: 0.12),
+                            onTap: () => onDestinationSelected(index),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: 48,
+                                minHeight: 54,
+                              ),
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 220),
+                                curve: Curves.easeOutCubic,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(16),
+                                  gradient: isSelected
+                                      ? LinearGradient(
+                                          begin: Alignment.topCenter,
+                                          end: Alignment.bottomCenter,
+                                          colors: <Color>[
+                                            colors.primaryViolet
+                                                .withValues(alpha: 0.24),
+                                            colors.deepViolet
+                                                .withValues(alpha: 0.1),
+                                          ],
+                                        )
+                                      : null,
+                                  border: Border.all(
+                                    color: isSelected
+                                        ? colors.neonViolet
+                                            .withValues(alpha: 0.34)
+                                        : Colors.transparent,
+                                    width: 0.9,
+                                  ),
+                                ),
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    AnimatedContainer(
+                                      duration:
+                                          const Duration(milliseconds: 220),
+                                      curve: Curves.easeOutCubic,
+                                      width: isSelected ? 22 : 0,
+                                      height: 2.5,
+                                      margin: const EdgeInsets.only(bottom: 4),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(2),
+                                        gradient: LinearGradient(
+                                          colors: <Color>[
+                                            colors.primaryViolet,
+                                            colors.neonViolet,
+                                            colors.etherGlow,
+                                          ],
+                                        ),
+                                        boxShadow: isSelected
+                                            ? <BoxShadow>[
+                                                BoxShadow(
+                                                  color: colors.neonViolet
+                                                      .withValues(alpha: 0.72),
+                                                  blurRadius: 6,
+                                                  spreadRadius: 0.4,
+                                                ),
+                                              ]
+                                            : null,
+                                      ),
+                                    ),
+                                    Icon(
+                                      isSelected ? tab.selectedIcon : tab.icon,
+                                      size: 21,
+                                      color: isSelected
+                                          ? colors.etherGlow
+                                          : colors.textSecondary,
+                                    ),
+                                    const SizedBox(height: 2),
+                                    FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      child: Text(
+                                        tab.label,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          height: 1.15,
+                                          fontWeight: isSelected
+                                              ? FontWeight.w600
+                                              : FontWeight.w500,
+                                          letterSpacing:
+                                              isSelected ? 0.15 : 0.1,
+                                          color: isSelected
+                                              ? colors.textPrimary
+                                              : colors.textSecondary
+                                                  .withValues(alpha: 0.88),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );

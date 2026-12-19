@@ -183,12 +183,11 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
 
         final header = Row(
           children: <Widget>[
-            DarkEtherBrandMark(
-              size: compact ? 28 : 34,
-              borderRadius: 9,
-              showGlow: !compact,
+            DarkEtherSectionIcon(
+              icon: Icons.cloud_download_rounded,
+              compact: compact,
             ),
-            const SizedBox(width: 10),
+            SizedBox(width: compact ? 10 : 12),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -201,13 +200,15 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
                         ? textTheme.titleLarge
                         : textTheme.headlineMedium,
                   ),
-                  if (!compact)
+                  if (!compact) ...<Widget>[
+                    const SizedBox(height: 2),
                     Text(
                       'YouTube, TikTok sin marca de agua y archivos locales',
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: textTheme.bodySmall,
                     ),
+                  ],
                 ],
               ),
             ),
@@ -276,6 +277,7 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
                         flex: 6,
                         child: SingleChildScrollView(
                           controller: _scrollController,
+                          padding: const EdgeInsets.only(bottom: 28),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: <Widget>[
@@ -293,6 +295,7 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
                         flex: 5,
                         child: SingleChildScrollView(
                           controller: _landscapeQueueScrollController,
+                          padding: const EdgeInsets.only(bottom: 28),
                           child: queueSection,
                         ),
                       ),
@@ -306,7 +309,12 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
 
         return SingleChildScrollView(
           controller: _scrollController,
-          padding: EdgeInsets.fromLTRB(pad, compact ? 10 : 14, pad, 24),
+          padding: EdgeInsets.fromLTRB(
+            pad,
+            compact ? 10 : 14,
+            pad,
+            compact ? 28 : 168,
+          ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[

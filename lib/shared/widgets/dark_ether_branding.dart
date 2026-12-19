@@ -28,54 +28,139 @@ class DarkEtherBrandMark extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.darkEtherColors;
+    final clampedRadius = borderRadius.clamp(0.0, size / 2.0);
+    final radius = BorderRadius.circular(clampedRadius);
+
+    return Padding(
+      padding: EdgeInsets.all(showGlow ? 3 : 0),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: radius,
+          color: colors.surfaceElevated,
+          boxShadow: showGlow
+              ? <BoxShadow>[
+                  BoxShadow(
+                    color: colors.primaryViolet.withValues(alpha: 0.3),
+                    blurRadius: 10,
+                    spreadRadius: 0,
+                  ),
+                ]
+              : null,
+        ),
+        child: DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            borderRadius: radius,
+            border: Border.all(
+              color: colors.neonViolet.withValues(alpha: 0.55),
+              width: 1.2,
+            ),
+          ),
+          child: ClipRRect(
+            borderRadius: radius,
+            clipBehavior: Clip.antiAlias,
+            child: SizedBox(
+              width: size,
+              height: size,
+              child: Image.asset(
+                DarkEtherBranding.logoAssetPath,
+                width: size,
+                height: size,
+                fit: BoxFit.cover,
+                errorBuilder: (context, error, stackTrace) {
+                  return DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: <Color>[
+                          colors.deepViolet,
+                          colors.obsidianBg,
+                        ],
+                      ),
+                    ),
+                    child: Center(
+                      child: Icon(
+                        Icons.graphic_eq_rounded,
+                        size: size * 0.56,
+                        color: colors.etherGlow,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Subtle obsidian squircle badge with a metallic violet gradient border used
+/// in editorial tab headers (Playlists, Importer, Settings) so the square brand
+/// mark stays distinctive on Home and brand cards.
+class DarkEtherSectionIcon extends StatelessWidget {
+  const DarkEtherSectionIcon({
+    super.key,
+    required this.icon,
+    this.compact = false,
+  });
+
+  final IconData icon;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.darkEtherColors;
+    final dimension = compact ? 34.0 : 42.0;
+    final outerRadius = BorderRadius.circular(compact ? 11 : 13);
+    final innerRadius = BorderRadius.circular(compact ? 10 : 12);
 
     return Container(
-      width: size,
-      height: size,
+      width: dimension,
+      height: dimension,
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(borderRadius),
-        border: Border.all(
-          color: colors.primaryViolet.withValues(alpha: 0.65),
-          width: 1.2,
+        borderRadius: outerRadius,
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: <Color>[
+            colors.primaryViolet.withValues(alpha: 0.68),
+            colors.surfaceBorder,
+            colors.neonViolet.withValues(alpha: 0.36),
+          ],
         ),
-        color: colors.surfaceElevated,
-        boxShadow: showGlow
-            ? <BoxShadow>[
+        boxShadow: compact
+            ? null
+            : <BoxShadow>[
                 BoxShadow(
-                  color: colors.primaryViolet.withValues(alpha: 0.28),
-                  blurRadius: 12,
-                  spreadRadius: 1,
+                  color: colors.primaryViolet.withValues(alpha: 0.18),
+                  blurRadius: 10,
+                  offset: const Offset(0, 2),
                 ),
-              ]
-            : null,
+              ],
       ),
-      clipBehavior: Clip.antiAlias,
-      child: Image.asset(
-        DarkEtherBranding.logoAssetPath,
-        width: size,
-        height: size,
-        fit: BoxFit.cover,
-        errorBuilder: (context, error, stackTrace) {
-          return DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: <Color>[
-                  colors.deepViolet,
-                  colors.obsidianBg,
-                ],
-              ),
-            ),
-            child: Center(
-              child: Icon(
-                Icons.graphic_eq_rounded,
-                size: size * 0.56,
-                color: colors.etherGlow,
-              ),
-            ),
-          );
-        },
+      padding: const EdgeInsets.all(1.1),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: innerRadius,
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: <Color>[
+              colors.surfaceElevated,
+              colors.surfaceDark,
+            ],
+          ),
+        ),
+        child: Center(
+          child: Icon(
+            icon,
+            size: compact ? 18 : 21,
+            color: colors.etherGlow,
+          ),
+        ),
       ),
     );
   }

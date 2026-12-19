@@ -26,7 +26,7 @@ final libraryRepositoryProvider = Provider<LibraryRepository>((ref) {
 ///
 /// Overridable by `MERGE-GATE` in `di.dart` with runtime patch metadata if desired.
 final appVersionLabelProvider = Provider<String>((ref) {
-  return 'DarkEther v1.0.0+1 · Shorebird OTA Ready';
+  return 'DarkEther v1.0.0+1 · Patch 1 (UI Refresh)';
 });
 
 /// Manages all locally stored tracks in `darkether.db`.

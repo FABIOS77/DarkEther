@@ -255,17 +255,41 @@ void main() {
 
         if (viewport.size == const Size(640, 360)) {
           expect(find.byType(NavigationRail), findsOneWidget);
+          expect(find.byKey(const Key('darkether_bottom_dock')), findsNothing);
         } else if (viewport.size == const Size(393, 873)) {
-          expect(find.byType(NavigationBar), findsOneWidget);
+          expect(find.byKey(const Key('darkether_bottom_dock')), findsOneWidget);
+          expect(find.byType(NavigationBar), findsNothing);
+          // Verify dock tab items keep >= 48dp touch targets.
+          for (final tab in DarkEtherTab.values) {
+            final itemSize =
+                tester.getSize(find.byKey(Key('darkether_dock_item_${tab.name}')));
+            expect(itemSize.width, greaterThanOrEqualTo(48));
+            expect(itemSize.height, greaterThanOrEqualTo(48));
+          }
+          expect(
+            find.byKey(const Key('library_offline_counter_pill')),
+            findsOneWidget,
+          );
+          expect(find.text('3 pistas · Offline'), findsOneWidget);
+          expect(
+            find.text('Buscar canciones, artistas o estilos...'),
+            findsOneWidget,
+          );
         } else {
           expect(find.byType(NavigationRail), findsNothing);
-          expect(find.byType(NavigationBar), findsNothing);
+          expect(find.byKey(const Key('darkether_bottom_dock')), findsNothing);
         }
 
         // Switch to Playlists tab.
         await tester.tap(find.byIcon(Icons.queue_music_outlined));
         await tester.pump(const Duration(milliseconds: 200));
         expect(find.text('Night Drive Violet'), findsOneWidget);
+        if (viewport.size == const Size(393, 873)) {
+          expect(
+            find.byKey(const Key('playlist_card_menu_backdrop')),
+            findsOneWidget,
+          );
+        }
         expect(tester.takeException(), isNull);
 
         // Switch to Importer tab.
@@ -294,6 +318,16 @@ void main() {
 
         expect(find.byType(ReorderableListView), findsOneWidget);
         expect(find.text('Night Drive Violet'), findsAtLeastNWidgets(1));
+        final playFinder = find.byKey(const Key('playlist_header_play_button'));
+        final shuffleFinder =
+            find.byKey(const Key('playlist_header_shuffle_button'));
+        expect(playFinder, findsOneWidget);
+        expect(shuffleFinder, findsOneWidget);
+        expect(find.text('Pistas'), findsNothing);
+        expect(
+          tester.getTopLeft(playFinder).dy,
+          closeTo(tester.getTopLeft(shuffleFinder).dy, 1.0),
+        );
         expect(tester.takeException(), isNull);
       });
     }
@@ -354,6 +388,16 @@ void main() {
       await tester.drag(find.byType(ListView), const Offset(0, 600));
       await tester.pump();
       expect(find.text('Verificado'), findsOneWidget);
+
+      // Scroll to the bottom brand card to verify the OTA patch version label.
+      final otaLabel = find.text('DarkEther v1.0.0+1 · Patch 1 (UI Refresh)');
+      await tester.dragUntilVisible(
+        otaLabel,
+        find.byType(ListView),
+        const Offset(0, -300),
+      );
+      await tester.pump();
+      expect(otaLabel, findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   });

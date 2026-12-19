@@ -77,12 +77,11 @@ class _PlaylistsScreenState extends ConsumerState<PlaylistsScreen> {
                   children: <Widget>[
                     Row(
                       children: <Widget>[
-                        DarkEtherBrandMark(
-                          size: compact ? 28 : 34,
-                          borderRadius: 9,
-                          showGlow: !compact,
+                        DarkEtherSectionIcon(
+                          icon: Icons.queue_music_rounded,
+                          compact: compact,
                         ),
-                        const SizedBox(width: 10),
+                        SizedBox(width: compact ? 10 : 12),
                         Expanded(
                           child: Text(
                             'Playlists',
@@ -230,7 +229,12 @@ class _PlaylistsScreenState extends ConsumerState<PlaylistsScreen> {
                       hasScrollBody: false,
                       child: Center(
                         child: Padding(
-                          padding: const EdgeInsets.all(20),
+                          padding: EdgeInsets.fromLTRB(
+                            20,
+                            20,
+                            20,
+                            compact ? 20 : (isLandscape ? 24 : 120),
+                          ),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: <Widget>[
@@ -269,7 +273,7 @@ class _PlaylistsScreenState extends ConsumerState<PlaylistsScreen> {
                     )
                   else if (compact)
                     SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(10, 8, 10, 20),
+                      padding: const EdgeInsets.fromLTRB(10, 8, 10, 24),
                       sliver: SliverList.separated(
                         itemCount: filtered.length,
                         separatorBuilder: (_, _) => const SizedBox(height: 8),
@@ -291,7 +295,12 @@ class _PlaylistsScreenState extends ConsumerState<PlaylistsScreen> {
                     )
                   else
                     SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
+                      padding: EdgeInsets.fromLTRB(
+                        16,
+                        10,
+                        16,
+                        isLandscape ? 32 : 168,
+                      ),
                       sliver: SliverGrid.builder(
                         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                           crossAxisCount: isLandscape ? 3 : 2,
@@ -386,11 +395,12 @@ class _PlaylistGridCard extends ConsumerWidget {
                           ),
                         ),
                         Positioned(
-                          top: 2,
-                          right: 2,
+                          top: 6,
+                          right: 6,
                           child: _PlaylistMenuButton(
                             onEdit: onEdit,
                             onDelete: onDelete,
+                            elevatedBackdrop: true,
                           ),
                         ),
                       ],
@@ -499,44 +509,87 @@ class _PlaylistMenuButton extends StatelessWidget {
   const _PlaylistMenuButton({
     required this.onEdit,
     required this.onDelete,
+    this.elevatedBackdrop = false,
   });
 
   final VoidCallback onEdit;
   final VoidCallback onDelete;
+  final bool elevatedBackdrop;
 
   @override
   Widget build(BuildContext context) {
     final colors = context.darkEtherColors;
+    const menuItems = <PopupMenuEntry<String>>[
+      PopupMenuItem<String>(
+        value: 'edit',
+        child: ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          leading: Icon(Icons.edit_outlined, size: 18),
+          title: Text('Editar'),
+        ),
+      ),
+      PopupMenuItem<String>(
+        value: 'delete',
+        child: ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          leading: Icon(Icons.delete_outline_rounded, size: 18),
+          title: Text('Eliminar'),
+        ),
+      ),
+    ];
+
+    void handleSelected(String value) {
+      if (value == 'edit') onEdit();
+      if (value == 'delete') onDelete();
+    }
+
+    if (elevatedBackdrop) {
+      return Material(
+        color: Colors.transparent,
+        shape: const CircleBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: PopupMenuButton<String>(
+          tooltip: 'Opciones de playlist',
+          onSelected: handleSelected,
+          itemBuilder: (context) => menuItems,
+          child: Container(
+            key: const Key('playlist_card_menu_backdrop'),
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: colors.obsidianBg.withValues(alpha: 0.62),
+              border: Border.all(
+                color: colors.textPrimary.withValues(alpha: 0.18),
+                width: 0.9,
+              ),
+              boxShadow: <BoxShadow>[
+                BoxShadow(
+                  color: colors.obsidianBg.withValues(alpha: 0.38),
+                  blurRadius: 6,
+                ),
+              ],
+            ),
+            child: Icon(
+              Icons.more_vert_rounded,
+              size: 18,
+              color: colors.textPrimary,
+            ),
+          ),
+        ),
+      );
+    }
+
     return PopupMenuButton<String>(
       icon: Icon(
         Icons.more_vert_rounded,
         size: 18,
         color: colors.textPrimary,
       ),
-      onSelected: (value) {
-        if (value == 'edit') onEdit();
-        if (value == 'delete') onDelete();
-      },
-      itemBuilder: (context) => const <PopupMenuEntry<String>>[
-        PopupMenuItem<String>(
-          value: 'edit',
-          child: ListTile(
-            dense: true,
-            contentPadding: EdgeInsets.zero,
-            leading: Icon(Icons.edit_outlined, size: 18),
-            title: Text('Editar'),
-          ),
-        ),
-        PopupMenuItem<String>(
-          value: 'delete',
-          child: ListTile(
-            dense: true,
-            contentPadding: EdgeInsets.zero,
-            leading: Icon(Icons.delete_outline_rounded, size: 18),
-            title: Text('Eliminar'),
-          ),
-        ),
-      ],
+      onSelected: handleSelected,
+      itemBuilder: (context) => menuItems,
     );
   }
 }

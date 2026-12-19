@@ -169,6 +169,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       builder: (context, constraints) {
         final mode = DarkEtherResponsive.modeFor(constraints);
         final compact = mode == DarkEtherLayoutMode.floatingCompact;
+        final isLandscape = mode == DarkEtherLayoutMode.splitLandscape;
         final horizontalPadding = compact ? 10.0 : 16.0;
 
         return CustomScrollView(
@@ -185,32 +186,102 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
                     Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: <Widget>[
                         DarkEtherBrandMark(
-                          size: compact ? 28 : 38,
-                          borderRadius: 10,
+                          size: compact ? 30 : 40,
+                          borderRadius: compact ? 9 : 12,
                           showGlow: !compact,
                         ),
-                        const SizedBox(width: 10),
+                        SizedBox(width: compact ? 8 : 12),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
                             children: <Widget>[
-                              Text(
-                                'DarkEther',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: compact
-                                    ? textTheme.titleLarge
-                                    : textTheme.headlineMedium,
-                              ),
-                              if (!compact)
-                                Text(
-                                  '${allTracks.length} pistas locales offline',
+                              ShaderMask(
+                                blendMode: BlendMode.srcIn,
+                                shaderCallback: (bounds) => LinearGradient(
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                  colors: <Color>[
+                                    colors.textPrimary,
+                                    colors.textPrimary,
+                                    colors.etherGlow,
+                                  ],
+                                  stops: const <double>[0.0, 0.52, 1.0],
+                                ).createShader(
+                                  Rect.fromLTWH(
+                                    0,
+                                    0,
+                                    bounds.width,
+                                    bounds.height,
+                                  ),
+                                ),
+                                child: Text(
+                                  'DarkEther',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: textTheme.bodySmall,
+                                  style: (compact
+                                          ? textTheme.titleLarge
+                                          : textTheme.headlineMedium)
+                                      ?.copyWith(
+                                    color: colors.textPrimary,
+                                    letterSpacing: compact ? -0.2 : -0.5,
+                                  ),
                                 ),
+                              ),
+                              if (!compact) ...<Widget>[
+                                const SizedBox(height: 4),
+                                Container(
+                                  key: const Key('library_offline_counter_pill'),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 9,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: colors.surfaceElevated
+                                        .withValues(alpha: 0.9),
+                                    borderRadius: BorderRadius.circular(999),
+                                    border: Border.all(
+                                      color: colors.surfaceBorder,
+                                      width: 0.9,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Container(
+                                        width: 6,
+                                        height: 6,
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: colors.neonViolet,
+                                          boxShadow: <BoxShadow>[
+                                            BoxShadow(
+                                              color: colors.neonViolet
+                                                  .withValues(alpha: 0.65),
+                                              blurRadius: 5,
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Flexible(
+                                        child: Text(
+                                          '${allTracks.length} ${allTracks.length == 1 ? 'pista' : 'pistas'} · Offline',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: textTheme.labelSmall?.copyWith(
+                                            color: colors.textSecondary,
+                                            letterSpacing: 0.25,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
                             ],
                           ),
                         ),
@@ -239,7 +310,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                         isDense: compact,
                         hintText: compact
                             ? 'Buscar pistas...'
-                            : 'Buscar título, artista, género o categoría...',
+                            : 'Buscar canciones, artistas o estilos...',
                         prefixIcon: const Icon(Icons.search_rounded, size: 20),
                         suffixIcon: filter.searchQuery.isNotEmpty
                             ? IconButton(
@@ -357,7 +428,12 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                       hasScrollBody: false,
                       child: Center(
                         child: Padding(
-                          padding: const EdgeInsets.all(20),
+                          padding: EdgeInsets.fromLTRB(
+                            20,
+                            20,
+                            20,
+                            compact ? 20 : (isLandscape ? 24 : 120),
+                          ),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: <Widget>[
@@ -407,7 +483,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                       horizontalPadding,
                       compact ? 8 : 12,
                       horizontalPadding,
-                      20,
+                      compact ? 24 : (isLandscape ? 32 : 168),
                     ),
                     sliver: SliverList.separated(
                       itemCount: tracks.length,

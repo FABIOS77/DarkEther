@@ -123,7 +123,6 @@ class PlaylistDetailScreen extends ConsumerWidget {
                             .read(audioEngineControllerProvider)
                             .playTrack(shuffled.first, queue: shuffled);
                       },
-                onAddTracks: () => _openAddTracksSheet(context, ref, tracks),
               );
 
               if (tracks.isEmpty) {
@@ -287,7 +286,6 @@ class _PlaylistHeader extends ConsumerWidget {
     required this.compact,
     required this.onPlayAll,
     required this.onShufflePlay,
-    required this.onAddTracks,
   });
 
   final Playlist playlist;
@@ -295,7 +293,6 @@ class _PlaylistHeader extends ConsumerWidget {
   final bool compact;
   final VoidCallback? onPlayAll;
   final VoidCallback? onShufflePlay;
-  final VoidCallback onAddTracks;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -372,24 +369,55 @@ class _PlaylistHeader extends ConsumerWidget {
             ],
           ),
           const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
+          Row(
             children: <Widget>[
-              FilledButton.icon(
-                onPressed: onPlayAll,
-                icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                label: const Text('Reproducir'),
+              Expanded(
+                child: FilledButton.icon(
+                  key: const Key('playlist_header_play_button'),
+                  onPressed: onPlayAll,
+                  style: FilledButton.styleFrom(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: compact ? 8 : 14,
+                      vertical: compact ? 10 : 12,
+                    ),
+                    minimumSize: const Size(0, 44),
+                  ),
+                  icon: Icon(
+                    Icons.play_arrow_rounded,
+                    size: compact ? 17 : 19,
+                  ),
+                  label: const Text(
+                    'Reproducir',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
               ),
-              OutlinedButton.icon(
-                onPressed: onShufflePlay,
-                icon: const Icon(Icons.shuffle_rounded, size: 17),
-                label: const Text('Aleatorio'),
-              ),
-              OutlinedButton.icon(
-                onPressed: onAddTracks,
-                icon: const Icon(Icons.add_rounded, size: 17),
-                label: const Text('Pistas'),
+              SizedBox(width: compact ? 8 : 12),
+              Expanded(
+                child: OutlinedButton.icon(
+                  key: const Key('playlist_header_shuffle_button'),
+                  onPressed: onShufflePlay,
+                  style: OutlinedButton.styleFrom(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: compact ? 8 : 14,
+                      vertical: compact ? 10 : 12,
+                    ),
+                    minimumSize: const Size(0, 44),
+                    side: BorderSide(
+                      color: colors.primaryViolet.withValues(alpha: 0.55),
+                    ),
+                  ),
+                  icon: Icon(
+                    Icons.shuffle_rounded,
+                    size: compact ? 16 : 18,
+                  ),
+                  label: const Text(
+                    'Aleatorio',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
               ),
             ],
           ),
