@@ -3,6 +3,7 @@ package com.darkether.darkether.extractor
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -11,6 +12,7 @@ import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -34,11 +36,13 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.math.pow
+import kotlin.math.PI
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -72,6 +76,16 @@ class DarkEtherExtractorEngine(
         private const val NETWORK_RETRIES = "3"
         private const val MIN_MUXER_BUFFER_BYTES = 256 * 1024
         private const val DOWNLOAD_EMIT_THROTTLE_MS = 120L
+
+        private const val ENVELOPE_MIN_BUCKETS = 160
+        private const val ENVELOPE_MAX_BUCKETS = 640
+        private const val ENVELOPE_SAMPLES_PER_SECOND = 4.0
+        private const val ENVELOPE_TIMEOUT_MS = 2500L
+        private const val ENVELOPE_SOFT_BUDGET_MS = 380L
+        private const val ENVELOPE_LOWPASS_CUTOFF_HZ = 200.0
+        private const val ENVELOPE_WINDOW_SECONDS = 0.048
+        private const val ENVELOPE_BASS_WEIGHT = 0.72
+        private const val ENVELOPE_FULL_WEIGHT = 0.28
 
         private val ALLOWED_FORMATS = setOf("m4a", "mp3", "opus", "wav", "flac")
         private val AUDIO_EXTENSIONS = setOf("m4a", "mp3", "opus", "wav", "flac", "ogg", "aac", "webm")
@@ -195,14 +209,14 @@ class DarkEtherExtractorEngine(
 
     private fun handleAnalyzeAudioEnvelope(call: MethodCall, result: MethodChannel.Result) {
         val filePath = call.argument<String>("filePath")?.trim().orEmpty()
-        val buckets = (call.argument<Number>("buckets")?.toInt() ?: 96).coerceIn(16, 256)
+        val requestedBuckets = call.argument<Number>("buckets")?.toInt()
         if (filePath.isEmpty()) {
             result.success(emptyList<Double>())
             return
         }
 
         scope.launch {
-            val envelope = analyzeAudioEnvelopeInternal(filePath, buckets)
+            val envelope = analyzeAudioEnvelopeInternal(filePath, requestedBuckets)
             replySuccess(result, envelope)
         }
     }
@@ -1131,147 +1145,445 @@ class DarkEtherExtractorEngine(
     }
 
     /**
-     * Scans compressed packet sizes via Android [MediaExtractor] (without audio
-     * decoding or `RECORD_AUDIO`) to build a normalized `0.0..1.0` energy curve.
+     * Decodes lightweight distributed PCM blocks via Android [MediaExtractor] +
+     * [MediaCodec] (in `Dispatchers.IO`, zero `RECORD_AUDIO` permission) to build
+     * a bass-weighted rhythmic RMS energy curve (~4 samples/sec, `160..640` buckets).
      *
-     * Returns an empty list for constant-bitrate (CBR) files with near-zero
-     * variance or on read failures so Flutter seamlessly uses its harmonic rhythm curve.
+     * Applies a 1-pole low-pass filter (~200 Hz) to emphasize kick/bass pulses,
+     * normalizes across P15..P95 percentiles, smooths with `[0.2, 0.6, 0.2]`, and
+     * enforces a strict 2.5s timeout ceiling (returning `emptyList()` on error or
+     * timeout so Flutter gracefully uses its serene breathing fallback).
      */
     private suspend fun analyzeAudioEnvelopeInternal(
         filePath: String,
-        buckets: Int,
+        requestedBuckets: Int?,
     ): List<Double> = withContext(Dispatchers.IO) {
         val file = File(filePath)
         if (!file.exists() || !file.isFile || file.length() == 0L) {
             return@withContext emptyList()
         }
 
+        val startMs = SystemClock.elapsedRealtime()
+        val hardDeadlineMs = startMs + ENVELOPE_TIMEOUT_MS
         val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        var codecStarted = false
+
         try {
             extractor.setDataSource(file.absolutePath)
             var audioTrackIndex = -1
-            var durationUs = 0L
+            var trackFormat: MediaFormat? = null
+            var mime = ""
 
             for (index in 0 until extractor.trackCount) {
-                val trackFormat = extractor.getTrackFormat(index)
-                val mime = trackFormat.getString(MediaFormat.KEY_MIME)
-                if (mime != null && mime.startsWith("audio/")) {
+                val candidate = extractor.getTrackFormat(index)
+                val candidateMime = candidate.getString(MediaFormat.KEY_MIME)
+                if (candidateMime != null && candidateMime.startsWith("audio/")) {
                     audioTrackIndex = index
-                    if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
-                        durationUs = trackFormat.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(0L)
-                    }
+                    trackFormat = candidate
+                    mime = candidateMime.lowercase(Locale.ROOT)
                     break
                 }
             }
 
-            if (audioTrackIndex < 0) return@withContext emptyList()
+            if (audioTrackIndex < 0 || trackFormat == null) {
+                return@withContext emptyList()
+            }
+
+            var durationUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                trackFormat.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            if (durationUs <= 0L) {
+                val probedMs = readMediaMetadata(file).durationMs
+                if (probedMs > 0L) {
+                    durationUs = probedMs * 1000L
+                }
+            }
+            if (durationUs <= 0L) {
+                return@withContext emptyList()
+            }
+
+            val durationSec = durationUs.toDouble() / 1_000_000.0
+            val adaptiveBuckets = (durationSec * ENVELOPE_SAMPLES_PER_SECOND)
+                .roundToInt()
+                .coerceIn(ENVELOPE_MIN_BUCKETS, ENVELOPE_MAX_BUCKETS)
+            val bucketCount = if (requestedBuckets != null && requestedBuckets > 0) {
+                requestedBuckets.coerceIn(64, ENVELOPE_MAX_BUCKETS)
+            } else {
+                adaptiveBuckets
+            }
+
             extractor.selectTrack(audioTrackIndex)
 
-            val bucketSums = DoubleArray(buckets)
-            val bucketCounts = IntArray(buckets)
-            var totalSamples = 0
-            val fallbackSizes = if (durationUs <= 0L) ArrayList<Long>(2048) else null
+            var sampleRate = if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8000, 192000)
+            } else {
+                44100
+            }
+            var channelCount = if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+            } else {
+                2
+            }
+            var pcmEncoding = if (trackFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                trackFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else {
+                AudioFormat.ENCODING_PCM_16BIT
+            }
 
-            while (totalSamples < 120_000) {
-                val sampleSize = extractor.sampleSize
-                if (sampleSize < 0) break
+            val rawBuckets = DoubleArray(bucketCount)
+            val populatedMask = BooleanArray(bucketCount)
+            var populatedCount = 0
+            var timedOut = false
+            val accumulator = PcmWindowAccumulator()
 
-                val sampleTimeUs = extractor.sampleTime
-                if (durationUs > 0L && sampleTimeUs >= 0L) {
-                    val bucketIdx = ((sampleTimeUs.toDouble() / durationUs.toDouble()) * buckets)
-                        .toInt()
-                        .coerceIn(0, buckets - 1)
-                    bucketSums[bucketIdx] += sampleSize.toDouble()
-                    bucketCounts[bucketIdx] += 1
+            if (mime == "audio/raw") {
+                val rawBufferSize = if (trackFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                    trackFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceIn(8192, 262144)
                 } else {
-                    fallbackSizes?.add(sampleSize)
+                    32768
                 }
+                val rawBuffer = ByteBuffer.allocate(rawBufferSize)
+                val alpha = computeLowPassAlpha(sampleRate)
+                val targetWindowFrames = (sampleRate * ENVELOPE_WINDOW_SECONDS).toInt().coerceAtLeast(512)
 
-                totalSamples += 1
-                if (!extractor.advance()) break
-            }
+                var bucketStep = 1
+                var probesDone = 0
+                var bucketIdx = 0
+                while (bucketIdx < bucketCount) {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (nowMs >= hardDeadlineMs) {
+                        timedOut = true
+                        break
+                    }
+                    if (probesDone >= 16 && probesDone % 16 == 0) {
+                        val elapsedMs = (nowMs - startMs).coerceAtLeast(1L)
+                        val remainingProbes = ((bucketCount - bucketIdx).toDouble() / bucketStep.toDouble())
+                        val projectedMs = elapsedMs + ((elapsedMs.toDouble() / probesDone.toDouble()) * remainingProbes)
+                        if (projectedMs > ENVELOPE_SOFT_BUDGET_MS * 2.2 && bucketStep < 4) {
+                            bucketStep = (bucketStep + 1).coerceAtMost(4)
+                        }
+                    }
 
-            if (fallbackSizes != null && fallbackSizes.isNotEmpty()) {
-                val total = fallbackSizes.size
-                for (i in 0 until total) {
-                    val bucketIdx = ((i.toDouble() / total.toDouble()) * buckets)
-                        .toInt()
-                        .coerceIn(0, buckets - 1)
-                    bucketSums[bucketIdx] += fallbackSizes[i].toDouble()
-                    bucketCounts[bucketIdx] += 1
+                    val targetUs = (((bucketIdx.toDouble() + 0.5) / bucketCount.toDouble()) * durationUs.toDouble())
+                        .toLong()
+                        .coerceIn(0L, durationUs)
+                    extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    accumulator.reset()
+
+                    var chunks = 0
+                    while (chunks < 4 && accumulator.frameCount < targetWindowFrames) {
+                        rawBuffer.clear()
+                        val readBytes = extractor.readSampleData(rawBuffer, 0)
+                        if (readBytes <= 0) break
+                        accumulatePcmWindow(
+                            buffer = rawBuffer,
+                            offset = 0,
+                            size = readBytes,
+                            channelCount = channelCount,
+                            pcmEncoding = pcmEncoding,
+                            alpha = alpha,
+                            state = accumulator,
+                        )
+                        chunks += 1
+                        if (!extractor.advance()) break
+                    }
+
+                    if (accumulator.frameCount >= 64) {
+                        rawBuckets[bucketIdx] = accumulator.weightedRms()
+                        populatedMask[bucketIdx] = true
+                        populatedCount += 1
+                    }
+                    probesDone += 1
+                    bucketIdx += bucketStep
+                }
+            } else {
+                codec = MediaCodec.createDecoderByType(mime)
+                codec.configure(trackFormat, null, null, 0)
+                codec.start()
+                codecStarted = true
+
+                val bufferInfo = MediaCodec.BufferInfo()
+                var alpha = computeLowPassAlpha(sampleRate)
+                var targetWindowFrames = (sampleRate * ENVELOPE_WINDOW_SECONDS).toInt().coerceAtLeast(512)
+
+                var bucketStep = 1
+                var probesDone = 0
+                var bucketIdx = 0
+                while (bucketIdx < bucketCount) {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (nowMs >= hardDeadlineMs) {
+                        timedOut = true
+                        break
+                    }
+                    if (probesDone >= 16 && probesDone % 16 == 0) {
+                        val elapsedMs = (nowMs - startMs).coerceAtLeast(1L)
+                        val remainingProbes = ((bucketCount - bucketIdx).toDouble() / bucketStep.toDouble())
+                        val projectedMs = elapsedMs + ((elapsedMs.toDouble() / probesDone.toDouble()) * remainingProbes)
+                        if (projectedMs > ENVELOPE_SOFT_BUDGET_MS * 2.2 && bucketStep < 4) {
+                            bucketStep = (bucketStep + 1).coerceAtMost(4)
+                        }
+                    }
+
+                    val targetUs = (((bucketIdx.toDouble() + 0.5) / bucketCount.toDouble()) * durationUs.toDouble())
+                        .toLong()
+                        .coerceIn(0L, durationUs)
+                    extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    codec.flush()
+                    accumulator.reset()
+
+                    var inputEos = false
+                    var inputsQueued = 0
+                    var iterations = 0
+                    var reachedOutputEos = false
+
+                    while (iterations < 16 &&
+                        accumulator.frameCount < targetWindowFrames &&
+                        !reachedOutputEos &&
+                        SystemClock.elapsedRealtime() < hardDeadlineMs
+                    ) {
+                        if (!inputEos && inputsQueued < 6) {
+                            val inIdx = codec.dequeueInputBuffer(2_000L)
+                            if (inIdx >= 0) {
+                                val inputBuffer = codec.getInputBuffer(inIdx)
+                                if (inputBuffer != null) {
+                                    inputBuffer.clear()
+                                    val sampleSize = extractor.readSampleData(inputBuffer, 0)
+                                    if (sampleSize < 0) {
+                                        codec.queueInputBuffer(
+                                            inIdx,
+                                            0,
+                                            0,
+                                            0L,
+                                            MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                                        )
+                                        inputEos = true
+                                    } else {
+                                        val samplePts = extractor.sampleTime.coerceAtLeast(0L)
+                                        codec.queueInputBuffer(inIdx, 0, sampleSize, samplePts, 0)
+                                        extractor.advance()
+                                        inputsQueued += 1
+                                    }
+                                }
+                            }
+                        }
+
+                        var drainSteps = 0
+                        while (drainSteps < 6 &&
+                            accumulator.frameCount < targetWindowFrames &&
+                            SystemClock.elapsedRealtime() < hardDeadlineMs
+                        ) {
+                            val outIdx = codec.dequeueOutputBuffer(bufferInfo, 3_500L)
+                            when {
+                                outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                    val outFmt = codec.outputFormat
+                                    if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                        sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                                            .coerceIn(8000, 192000)
+                                        alpha = computeLowPassAlpha(sampleRate)
+                                        targetWindowFrames = (sampleRate * ENVELOPE_WINDOW_SECONDS)
+                                            .toInt()
+                                            .coerceAtLeast(512)
+                                    }
+                                    if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                        channelCount = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                                            .coerceIn(1, 8)
+                                    }
+                                    if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                                        pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                                    }
+                                }
+                                outIdx >= 0 -> {
+                                    try {
+                                        val outBuffer = codec.getOutputBuffer(outIdx)
+                                        if (outBuffer != null && bufferInfo.size > 0) {
+                                            accumulatePcmWindow(
+                                                buffer = outBuffer,
+                                                offset = bufferInfo.offset,
+                                                size = bufferInfo.size,
+                                                channelCount = channelCount,
+                                                pcmEncoding = pcmEncoding,
+                                                alpha = alpha,
+                                                state = accumulator,
+                                            )
+                                        }
+                                    } finally {
+                                        codec.releaseOutputBuffer(outIdx, false)
+                                    }
+                                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                        reachedOutputEos = true
+                                        break
+                                    }
+                                }
+                                else -> break
+                            }
+                            drainSteps += 1
+                        }
+                        iterations += 1
+                    }
+
+                    if (accumulator.frameCount >= 64) {
+                        rawBuckets[bucketIdx] = accumulator.weightedRms()
+                        populatedMask[bucketIdx] = true
+                        populatedCount += 1
+                    }
+
+                    probesDone += 1
+                    bucketIdx += bucketStep
                 }
             }
 
-            if (totalSamples < 8) return@withContext emptyList()
-
-            val raw = DoubleArray(buckets)
-            var populated = 0
-            for (i in 0 until buckets) {
-                if (bucketCounts[i] > 0) {
-                    raw[i] = bucketSums[i] / bucketCounts[i].toDouble()
-                    populated += 1
-                } else {
-                    raw[i] = -1.0
-                }
-            }
-            if (populated < 4) return@withContext emptyList()
-
-            // Fill empty buckets via nearest valid neighbor.
-            var lastKnown = raw.firstOrNull { it >= 0.0 } ?: return@withContext emptyList()
-            for (i in 0 until buckets) {
-                if (raw[i] >= 0.0) {
-                    lastKnown = raw[i]
-                } else {
-                    raw[i] = lastKnown
-                }
-            }
-
-            val mean = raw.average()
-            if (mean <= 0.0) return@withContext emptyList()
-
-            var varianceSum = 0.0
-            for (v in raw) {
-                val diff = v - mean
-                varianceSum += diff * diff
-            }
-            val stdDev = sqrt(varianceSum / buckets.toDouble())
-            val coeffVariation = stdDev / mean
-
-            // Reject CBR / flat files where packet sizes carry no musical dynamics.
-            if (coeffVariation < 0.018) {
+            if ((timedOut && populatedCount < (bucketCount / 4)) || populatedCount < 8) {
                 return@withContext emptyList()
             }
 
-            val sorted = raw.sortedArray()
-            val lowBound = sorted[(buckets * 0.05).toInt().coerceIn(0, buckets - 1)]
-            val highBound = sorted[(buckets * 0.96).toInt().coerceIn(0, buckets - 1)]
-            val span = highBound - lowBound
-            if (span <= 1e-6) {
+            // Linearly interpolate any skipped or unpopulated buckets between nearest neighbors.
+            interpolateUnpopulatedBuckets(rawBuckets, populatedMask)
+
+            val sorted = rawBuckets.sortedArray()
+            val p15 = sorted[((bucketCount - 1) * 0.15).roundToInt().coerceIn(0, bucketCount - 1)]
+            val p95 = sorted[((bucketCount - 1) * 0.95).roundToInt().coerceIn(0, bucketCount - 1)]
+            val span = p95 - p15
+            if (p95 <= 1e-5 || span <= 1e-6) {
                 return@withContext emptyList()
             }
 
-            val normalized = DoubleArray(buckets) { i ->
-                val linear = ((raw[i] - lowBound) / span).coerceIn(0.0, 1.0)
-                // Slight contrast shaping for crisp rhythmic pulse.
-                linear.pow(0.85).coerceIn(0.0, 1.0)
+            val normalized = DoubleArray(bucketCount) { i ->
+                ((rawBuckets[i] - p15) / span).coerceIn(0.0, 1.0)
             }
 
-            // Light 3-tap smoothing so transitions feel organic.
-            List(buckets) { i ->
+            // Moving average smoothing pass [0.2, 0.6, 0.2] for organic rhythmic swells.
+            List(bucketCount) { i ->
                 val prev = normalized[(i - 1).coerceAtLeast(0)]
                 val curr = normalized[i]
-                val next = normalized[(i + 1).coerceAtMost(buckets - 1)]
+                val next = normalized[(i + 1).coerceAtMost(bucketCount - 1)]
                 ((prev * 0.2) + (curr * 0.6) + (next * 0.2)).coerceIn(0.0, 1.0)
             }
         } catch (e: Throwable) {
-            Log.w(TAG, "Audio envelope analysis skipped: ${formatThrowable(e)}")
+            Log.w(TAG, "PCM audio envelope analysis skipped: ${formatThrowable(e)}")
             emptyList()
         } finally {
             try {
+                if (codecStarted) {
+                    codec?.stop()
+                }
+            } catch (_: Throwable) {
+                // Ignore stop errors on cleanup.
+            }
+            try {
+                codec?.release()
+            } catch (_: Throwable) {
+                // Ignore codec release errors.
+            }
+            try {
                 extractor.release()
             } catch (_: Throwable) {
-                // Ignore release errors.
+                // Ignore extractor release errors.
             }
+        }
+    }
+
+    private fun computeLowPassAlpha(sampleRate: Int): Double {
+        val omega = 2.0 * PI * ENVELOPE_LOWPASS_CUTOFF_HZ
+        return (omega / (omega + sampleRate.coerceAtLeast(8000).toDouble())).coerceIn(0.005, 0.5)
+    }
+
+    private fun accumulatePcmWindow(
+        buffer: ByteBuffer,
+        offset: Int,
+        size: Int,
+        channelCount: Int,
+        pcmEncoding: Int,
+        alpha: Double,
+        state: PcmWindowAccumulator,
+    ) {
+        if (size <= 0 || channelCount <= 0) return
+        val safeOffset = offset.coerceAtLeast(0)
+        val end = (safeOffset + size).coerceAtMost(buffer.capacity())
+        if (end <= safeOffset) return
+
+        val dup = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        dup.position(safeOffset)
+        dup.limit(end)
+
+        val ch = channelCount.coerceAtLeast(1)
+        val invChannels = 1.0 / ch.toDouble()
+
+        when (pcmEncoding) {
+            AudioFormat.ENCODING_PCM_FLOAT -> {
+                val bytesPerFrame = ch * 4
+                val frameCount = (end - safeOffset) / bytesPerFrame
+                for (f in 0 until frameCount) {
+                    var sum = 0.0
+                    for (c in 0 until ch) {
+                        sum += dup.float.toDouble()
+                    }
+                    state.pushSample((sum * invChannels).coerceIn(-1.0, 1.0), alpha)
+                }
+            }
+            AudioFormat.ENCODING_PCM_8BIT -> {
+                val frameCount = (end - safeOffset) / ch
+                for (f in 0 until frameCount) {
+                    var sum = 0.0
+                    for (c in 0 until ch) {
+                        val unsigned = dup.get().toInt() and 0xFF
+                        sum += (unsigned - 128) / 128.0
+                    }
+                    state.pushSample((sum * invChannels).coerceIn(-1.0, 1.0), alpha)
+                }
+            }
+            else -> {
+                val bytesPerFrame = ch * 2
+                val frameCount = (end - safeOffset) / bytesPerFrame
+                for (f in 0 until frameCount) {
+                    var sum = 0.0
+                    for (c in 0 until ch) {
+                        sum += dup.short.toDouble() / 32768.0
+                    }
+                    state.pushSample((sum * invChannels).coerceIn(-1.0, 1.0), alpha)
+                }
+            }
+        }
+    }
+
+    private fun interpolateUnpopulatedBuckets(values: DoubleArray, populated: BooleanArray) {
+        val n = values.size
+        var firstPopulated = -1
+        for (i in 0 until n) {
+            if (populated[i]) {
+                firstPopulated = i
+                break
+            }
+        }
+        if (firstPopulated < 0) return
+
+        for (i in 0 until firstPopulated) {
+            values[i] = values[firstPopulated]
+        }
+
+        var prevIdx = firstPopulated
+        var idx = firstPopulated + 1
+        while (idx < n) {
+            if (populated[idx]) {
+                val gap = idx - prevIdx
+                if (gap > 1) {
+                    val startVal = values[prevIdx]
+                    val endVal = values[idx]
+                    for (step in 1 until gap) {
+                        val frac = step.toDouble() / gap.toDouble()
+                        values[prevIdx + step] = startVal + ((endVal - startVal) * frac)
+                    }
+                }
+                prevIdx = idx
+            }
+            idx += 1
+        }
+
+        for (i in (prevIdx + 1) until n) {
+            values[i] = values[prevIdx]
         }
     }
 
@@ -1891,6 +2203,42 @@ class DarkEtherExtractorEngine(
         val artist: String = "",
         val durationMs: Long = 0L,
     )
+
+    private class PcmWindowAccumulator {
+        var lpState: Double = 0.0
+        var lpPrimed: Boolean = false
+        var bassSqSum: Double = 0.0
+        var fullSqSum: Double = 0.0
+        var frameCount: Int = 0
+
+        fun reset() {
+            lpState = 0.0
+            lpPrimed = false
+            bassSqSum = 0.0
+            fullSqSum = 0.0
+            frameCount = 0
+        }
+
+        fun pushSample(mono: Double, alpha: Double) {
+            if (!lpPrimed) {
+                lpState = mono
+                lpPrimed = true
+            } else {
+                lpState += alpha * (mono - lpState)
+            }
+            bassSqSum += lpState * lpState
+            fullSqSum += mono * mono
+            frameCount += 1
+        }
+
+        fun weightedRms(): Double {
+            if (frameCount <= 0) return 0.0
+            val n = frameCount.toDouble()
+            val bassRms = sqrt(bassSqSum / n)
+            val fullRms = sqrt(fullSqSum / n)
+            return (bassRms * ENVELOPE_BASS_WEIGHT) + (fullRms * ENVELOPE_FULL_WEIGHT)
+        }
+    }
 
     private class TaskCancelledException : Exception("Extraction task cancelled")
 

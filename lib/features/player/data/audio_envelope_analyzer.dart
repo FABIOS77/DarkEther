@@ -4,21 +4,25 @@ import 'package:darkether/core/contracts/extractor_gateway.dart';
 import 'package:darkether/core/models/track.dart';
 import 'package:darkether/core/storage/media_path_resolver.dart';
 
-/// Reads and caches a 96-bucket normalized audio energy curve per `trackId`
-/// from the native `MediaExtractor` method `analyzeAudioEnvelope` without
+/// Reads and caches a bass-weighted normalized PCM RMS audio energy curve per
+/// `trackId` from the native `MediaExtractor` + `MediaCodec` method
+/// `analyzeAudioEnvelope` (~4 samples/sec, `160..640` buckets) without
 /// requesting `RECORD_AUDIO`.
 class AudioEnvelopeAnalyzer {
   AudioEnvelopeAnalyzer({
     required MediaPathResolver pathResolver,
     MethodChannel? methodChannel,
-    this.defaultBuckets = 96,
+    this.defaultBuckets,
   })  : _pathResolver = pathResolver,
         _methodChannel =
             methodChannel ?? const MethodChannel(ExtractorChannels.methods);
 
   final MediaPathResolver _pathResolver;
   final MethodChannel _methodChannel;
-  final int defaultBuckets;
+
+  /// Optional explicit bucket override. When `null`, Kotlin automatically
+  /// selects ~4 samples/sec clamped between `160` and `640` buckets.
+  final int? defaultBuckets;
 
   final Map<String, List<double>> _cache = <String, List<double>>{};
   final Map<String, Future<List<double>>> _inFlight =
@@ -29,8 +33,8 @@ class AudioEnvelopeAnalyzer {
 
   /// Analyzes (or returns cached) normalized `0.0..1.0` envelope values for [track].
   ///
-  /// Returns an empty list on CBR tracks, missing files, or unsupported platforms
-  /// so `EtherReactiveArtworkFrame` falls back seamlessly to its harmonic rhythm curve.
+  /// Returns an empty list on missing files, timeouts, or unsupported platforms
+  /// so `EtherReactiveArtworkFrame` stays serene with its slow breathing curve.
   Future<List<double>> getEnvelope(Track track) {
     final cached = _cache[track.id];
     if (cached != null) return Future<List<double>>.value(cached);
@@ -43,12 +47,13 @@ class AudioEnvelopeAnalyzer {
           return const <double>[];
         }
 
+        final args = <String, Object?>{
+          'filePath': audioFile.path,
+          if (defaultBuckets != null) 'buckets': defaultBuckets,
+        };
         final raw = await _methodChannel.invokeListMethod<dynamic>(
           'analyzeAudioEnvelope',
-          <String, Object?>{
-            'filePath': audioFile.path,
-            'buckets': defaultBuckets,
-          },
+          args,
         );
 
         if (raw == null || raw.isEmpty) {

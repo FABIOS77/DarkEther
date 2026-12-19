@@ -122,7 +122,8 @@ class MiniPlayerBar extends ConsumerWidget {
                                   relativePath:
                                       currentTrack.relativeArtworkPath,
                                   pathResolver: pathResolver,
-                                  borderRadius: 10,
+                                  borderRadius: 0,
+                                  showBorder: false,
                                   accentColor: dominantColor,
                                 ),
                               ),

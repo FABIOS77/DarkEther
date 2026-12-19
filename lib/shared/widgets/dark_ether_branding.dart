@@ -134,39 +134,54 @@ class DarkEtherArtwork extends StatelessWidget {
     final colors = context.darkEtherColors;
     final resolvedFile = _resolveExistingFile();
     final borderAccent = accentColor ?? colors.surfaceBorder;
+    final radius = borderRadius.clamp(0.0, size / 2.0);
 
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(borderRadius),
-        color: colors.surfaceElevated,
-        border: showBorder
-            ? Border.all(
-                color: borderAccent.withValues(alpha: 0.8),
-                width: 1,
-              )
-            : null,
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: resolvedFile != null
-          ? Image.file(
-              resolvedFile,
-              width: size,
-              height: size,
-              fit: BoxFit.cover,
-              errorBuilder: (context, error, stackTrace) =>
-                  _StylizedLogoFallback(
-                size: size,
-                accentColor: accentColor,
-                showBadge: showFallbackBadge,
-              ),
-            )
-          : _StylizedLogoFallback(
+    final artworkContent = resolvedFile != null
+        ? Image.file(
+            resolvedFile,
+            width: size,
+            height: size,
+            fit: BoxFit.cover,
+            errorBuilder: (context, error, stackTrace) => _StylizedLogoFallback(
               size: size,
               accentColor: accentColor,
               showBadge: showFallbackBadge,
             ),
+          )
+        : _StylizedLogoFallback(
+            size: size,
+            accentColor: accentColor,
+            showBadge: showFallbackBadge,
+          );
+
+    Widget content = SizedBox(
+      width: size,
+      height: size,
+      child: artworkContent,
+    );
+
+    if (radius > 0) {
+      content = ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        clipBehavior: Clip.antiAlias,
+        child: content,
+      );
+    }
+
+    if (!showBorder) {
+      return content;
+    }
+
+    return DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        border: Border.all(
+          color: borderAccent.withValues(alpha: 0.8),
+          width: 1,
+        ),
+      ),
+      child: content,
     );
   }
 }

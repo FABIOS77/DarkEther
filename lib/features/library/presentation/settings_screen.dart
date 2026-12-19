@@ -28,6 +28,7 @@ class SettingsScreen extends ConsumerWidget {
     final colors = context.darkEtherColors;
     final textTheme = Theme.of(context).textTheme;
     final guideAsync = ref.watch(xiaomiBatteryGuideProvider);
+    final hyperIslandAsync = ref.watch(hyperIslandSettingsProvider);
     final versionLabel = ref.watch(appVersionLabelProvider);
 
     return LayoutBuilder(
@@ -74,6 +75,19 @@ class SettingsScreen extends ConsumerWidget {
             SizedBox(height: compact ? 10 : 16),
             // Reserved Backup / Restore slot for AGENT-5
             backupSection ?? const _DefaultBackupPlaceholderCard(),
+            SizedBox(height: compact ? 10 : 16),
+            // Xiaomi HyperIsland Experimental Focus API Toggle
+            hyperIslandAsync.when(
+              loading: () => const SizedBox.shrink(),
+              error: (_, _) => const SizedBox.shrink(),
+              data: (islandState) => _HyperIslandFocusToggleCard(
+                state: islandState,
+                compact: compact,
+                onChanged: (value) => ref
+                    .read(hyperIslandSettingsProvider.notifier)
+                    .setEnabled(value),
+              ),
+            ),
             SizedBox(height: compact ? 10 : 16),
             // Xiaomi HyperOS Battery & HyperIsland Optimization Guide
             guideAsync.when(
@@ -145,6 +159,117 @@ class SettingsScreen extends ConsumerWidget {
           ],
         );
       },
+    );
+  }
+}
+
+class _HyperIslandFocusToggleCard extends StatelessWidget {
+  const _HyperIslandFocusToggleCard({
+    required this.state,
+    required this.compact,
+    required this.onChanged,
+  });
+
+  final HyperIslandSettingsState state;
+  final bool compact;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.darkEtherColors;
+    final textTheme = Theme.of(context).textTheme;
+    final device = state.deviceInfo;
+    final badgeText = device.hyperOsVersion.isNotEmpty
+        ? device.hyperOsVersion
+        : (device.isXiaomi ? 'Xiaomi / HyperOS' : 'Focus API');
+
+    return Card(
+      child: Padding(
+        padding: EdgeInsets.all(compact ? 10 : 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Icon(
+                  Icons.blur_circular_rounded,
+                  size: 20,
+                  color: state.isEnabled
+                      ? colors.neonViolet
+                      : colors.textSecondary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Xiaomi HyperIsland experimental (Focus API)',
+                    style: textTheme.titleSmall,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Switch.adaptive(
+                  key: const Key('hyperisland_focus_toggle'),
+                  value: state.isEnabled,
+                  activeThumbColor: colors.etherGlow,
+                  activeTrackColor: colors.primaryViolet.withValues(alpha: 0.55),
+                  onChanged: onChanged,
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Activa la isla nativa de Xiaomi HyperOS (param_v2) junto a la notificación MediaStyle estándar, actualizando solo al cambiar de pista o reproducir/pausar.',
+              style: textTheme.bodySmall,
+            ),
+            if (!compact) ...<Widget>[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: <Widget>[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colors.surfaceDark,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: state.isEnabled
+                            ? colors.primaryViolet.withValues(alpha: 0.6)
+                            : colors.surfaceBorder,
+                      ),
+                    ),
+                    child: Text(
+                      badgeText,
+                      style: textTheme.labelSmall?.copyWith(
+                        color: state.isEnabled
+                            ? colors.etherGlow
+                            : colors.textSecondary,
+                      ),
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colors.surfaceDark,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: colors.surfaceBorder),
+                    ),
+                    child: Text(
+                      'MediaStyle Bluetooth activo',
+                      style: textTheme.labelSmall,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }

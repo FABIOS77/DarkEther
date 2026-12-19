@@ -87,7 +87,7 @@ void main() {
       expect(frameKey.currentState!.isAnimating, isTrue);
     });
 
-    test('computeEnergyAt interpolates real envelope and falls back to harmonic curve',
+    test('computeEnergyAt interpolates real envelope and stays serene on fallback',
         () {
       final realLow = EtherReactiveArtworkFrame.computeEnergyAt(
         envelope: const <double>[0.1, 0.9],
@@ -103,14 +103,113 @@ void main() {
       );
       expect(realHigh, greaterThan(realLow));
 
-      // CBR fallback (empty envelope) stays cleanly within 0.18..1.0
-      final harmonic = EtherReactiveArtworkFrame.computeEnergyAt(
+      // Pending/empty envelope fallback remains calm and unhurried (0.14..0.34).
+      final serene = EtherReactiveArtworkFrame.computeEnergyAt(
         envelope: const <double>[],
         position: const Duration(milliseconds: 4250),
         duration: const Duration(minutes: 3),
         phase: 0.35,
       );
-      expect(harmonic, inInclusiveRange(0.18, 1.0));
+      expect(serene, inInclusiveRange(0.14, 0.34));
+    });
+
+    test('smoothEnergy applies faster attack (0.16) than silky slow release (0.05) and calm rotation period',
+        () {
+      final afterAttack = EtherReactiveArtworkFrame.smoothEnergy(
+        current: 0.0,
+        target: 1.0,
+        dtSeconds: 1.0 / 60.0,
+      );
+      final afterRelease = EtherReactiveArtworkFrame.smoothEnergy(
+        current: 1.0,
+        target: 0.0,
+        dtSeconds: 1.0 / 60.0,
+      );
+      expect(afterAttack, closeTo(0.16, 0.002));
+      expect(1.0 - afterRelease, closeTo(0.05, 0.002));
+      expect(afterAttack, greaterThan(1.0 - afterRelease));
+
+      // Serene rotation period (~11s calm/pending -> ~6.5s high sustained).
+      expect(
+        EtherReactiveArtworkFrame.rotationPeriodSeconds(
+          sustainedEnergy: 0.9,
+          hasEnvelope: false,
+        ),
+        closeTo(11.0, 0.001),
+      );
+      expect(
+        EtherReactiveArtworkFrame.rotationPeriodSeconds(
+          sustainedEnergy: 0.0,
+          hasEnvelope: true,
+        ),
+        closeTo(11.0, 0.001),
+      );
+      expect(
+        EtherReactiveArtworkFrame.rotationPeriodSeconds(
+          sustainedEnergy: 1.0,
+          hasEnvelope: true,
+        ),
+        closeTo(6.5, 0.001),
+      );
+    });
+
+    testWidgets('clips child artwork with concentric anti-aliased ClipRRect and smooths energy over frames',
+        (tester) async {
+      final frameKey = GlobalKey<EtherReactiveArtworkFrameState>();
+      const outerRadius = 20.0;
+      final expectedInset = EtherReactiveArtworkFrame.computeInset(
+        EtherReactiveArtworkFrame.maxBorderWidth(compact: false),
+      );
+      final expectedInnerRadius = EtherReactiveArtworkFrame.computeInnerRadius(
+        outerRadius,
+        expectedInset,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: DarkEtherTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: EtherReactiveArtworkFrame(
+                key: frameKey,
+                isPlaying: true,
+                dominantColor: DarkEtherPalette.primaryViolet,
+                position: const Duration(seconds: 50),
+                duration: const Duration(seconds: 100),
+                envelope: List<double>.filled(240, 1.0),
+                borderRadius: outerRadius,
+                child: const SizedBox(width: 140, height: 140),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final paddingWidget = tester.widget<Padding>(
+        find.byKey(const Key('ether_reactive_artwork_padding')),
+      );
+      expect(paddingWidget.padding, EdgeInsets.all(expectedInset));
+
+      final clipWidget = tester.widget<ClipRRect>(
+        find.byKey(const Key('ether_reactive_artwork_clip')),
+      );
+      expect(clipWidget.clipBehavior, Clip.antiAlias);
+      expect(clipWidget.borderRadius, BorderRadius.circular(expectedInnerRadius));
+
+      // Pump a single 16ms frame -> energy rises smoothly (not jumping straight to 1.0).
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pump(const Duration(milliseconds: 16));
+      final energyEarly = frameKey.currentState!.smoothedEnergy;
+      expect(energyEarly, greaterThan(0.05));
+      expect(energyEarly, lessThan(0.50));
+
+      // Pump additional frames -> energy climbs gradually while rotation stays slow.
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(frameKey.currentState!.smoothedEnergy, greaterThan(energyEarly));
+      expect(frameKey.currentState!.rotationRadians, greaterThan(0.0));
+      expect(frameKey.currentState!.rotationRadians, lessThan(0.35));
     });
   });
 
@@ -143,7 +242,7 @@ void main() {
           final args = call.arguments as Map<Object?, Object?>;
           final path = args['filePath']! as String;
           if (path.contains('cbr')) return <double>[];
-          return List<double>.generate(96, (i) => (i % 10) / 10.0);
+          return List<double>.generate(320, (i) => (i % 10) / 10.0);
         }
         return null;
       });
@@ -171,8 +270,9 @@ void main() {
 
       final first = await analyzer.getEnvelope(vbrTrack);
       final second = await analyzer.getEnvelope(vbrTrack);
-      expect(first, hasLength(96));
-      expect(second, hasLength(96));
+      expect(first, hasLength(320));
+      expect(second, hasLength(320));
+      expect(analyzer.getCachedEnvelope(vbrTrack.id), hasLength(320));
       expect(nativeCalls, 1);
 
       final cbrResult = await analyzer.getEnvelope(cbrTrack);

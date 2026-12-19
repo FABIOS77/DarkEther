@@ -786,7 +786,7 @@ class _SwipeableArtworkPager extends StatelessWidget {
         return LayoutBuilder(
           builder: (context, box) {
             final maxSide = box.biggest.shortestSide;
-            final haloMargin = compact ? 6.0 : 12.0;
+            final haloMargin = compact ? 8.0 : 18.0;
             final artworkSide = math.max(48.0, maxSide - haloMargin);
             final radius = compact ? 14.0 : 20.0;
 
@@ -794,7 +794,8 @@ class _SwipeableArtworkPager extends StatelessWidget {
               size: artworkSide,
               relativePath: track?.relativeArtworkPath,
               pathResolver: pathResolver,
-              borderRadius: radius,
+              borderRadius: 0,
+              showBorder: false,
               accentColor: isActive ? colors.neonViolet : colors.surfaceBorder,
               showFallbackBadge: true,
             );
