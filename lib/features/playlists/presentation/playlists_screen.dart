@@ -546,39 +546,40 @@ class _PlaylistMenuButton extends StatelessWidget {
     }
 
     if (elevatedBackdrop) {
-      return Material(
-        color: Colors.transparent,
-        shape: const CircleBorder(),
-        clipBehavior: Clip.antiAlias,
-        child: PopupMenuButton<String>(
-          tooltip: 'Opciones de playlist',
-          onSelected: handleSelected,
-          itemBuilder: (context) => menuItems,
-          child: Container(
-            key: const Key('playlist_card_menu_backdrop'),
-            width: 34,
-            height: 34,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: colors.obsidianBg.withValues(alpha: 0.62),
-              border: Border.all(
-                color: colors.textPrimary.withValues(alpha: 0.18),
-                width: 0.9,
+      return PopupMenuButton<String>(
+        tooltip: 'Opciones de playlist',
+        padding: EdgeInsets.zero,
+        style: IconButton.styleFrom(
+          padding: EdgeInsets.zero,
+          minimumSize: const Size(34, 34),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        icon: Container(
+          key: const Key('playlist_card_menu_backdrop'),
+          width: 34,
+          height: 34,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: colors.obsidianBg.withValues(alpha: 0.62),
+            border: Border.all(
+              color: colors.textPrimary.withValues(alpha: 0.18),
+              width: 0.9,
+            ),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: colors.obsidianBg.withValues(alpha: 0.38),
+                blurRadius: 6,
               ),
-              boxShadow: <BoxShadow>[
-                BoxShadow(
-                  color: colors.obsidianBg.withValues(alpha: 0.38),
-                  blurRadius: 6,
-                ),
-              ],
-            ),
-            child: Icon(
-              Icons.more_vert_rounded,
-              size: 18,
-              color: colors.textPrimary,
-            ),
+            ],
+          ),
+          child: Icon(
+            Icons.more_vert_rounded,
+            size: 18,
+            color: colors.textPrimary,
           ),
         ),
+        onSelected: handleSelected,
+        itemBuilder: (context) => menuItems,
       );
     }
 
