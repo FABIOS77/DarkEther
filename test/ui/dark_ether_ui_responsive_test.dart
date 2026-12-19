@@ -25,6 +25,7 @@ import 'package:darkether/features/playlists/application/playlist_providers.dart
 import 'package:darkether/features/playlists/domain/playlist_repository.dart';
 import 'package:darkether/features/playlists/presentation/playlist_detail_screen.dart';
 import 'package:darkether/features/playlists/presentation/playlists_screen.dart';
+import 'package:darkether/shared/widgets/dark_ether_responsive.dart';
 import 'package:darkether/shared/widgets/dark_ether_shell.dart';
 import 'package:darkether/shared/widgets/ether_aura_background.dart';
 import 'package:darkether/shared/widgets/playing_equalizer_indicator.dart';
@@ -390,7 +391,7 @@ void main() {
       expect(find.text('Verificado'), findsOneWidget);
 
       // Scroll to the bottom brand card to verify the OTA patch version label.
-      final otaLabel = find.text('DarkEther v1.0.0+1 · Patch 1 (UI Refresh)');
+      final otaLabel = find.text('DarkEther v1.0.0+1 · Patch 2 (Keyboard Fix)');
       await tester.dragUntilVisible(
         otaLabel,
         find.byType(ListView),
@@ -400,6 +401,154 @@ void main() {
       expect(otaLabel, findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+
+    test('DarkEtherResponsive.modeFor ignores keyboard inset when classifying layout', () {
+      // Portrait 393x873 with status bar + soft keyboard shrinks body height
+      // below compactHeightThreshold (520), yet stays portraitStandard.
+      expect(
+        DarkEtherResponsive.modeFor(
+          const BoxConstraints(maxWidth: 393, maxHeight: 497),
+          bottomInset: 340,
+        ),
+        DarkEtherLayoutMode.portraitStandard,
+      );
+
+      // Genuine Xiaomi floating window (280x440, no keyboard) stays compact.
+      expect(
+        DarkEtherResponsive.modeFor(
+          const BoxConstraints(maxWidth: 280, maxHeight: 440),
+          bottomInset: 0,
+        ),
+        DarkEtherLayoutMode.floatingCompact,
+      );
+
+      // Genuine horizontal split-screen (640x360, no keyboard) stays landscape.
+      expect(
+        DarkEtherResponsive.modeFor(
+          const BoxConstraints(maxWidth: 640, maxHeight: 360),
+          bottomInset: 0,
+        ),
+        DarkEtherLayoutMode.splitLandscape,
+      );
+    });
+
+    testWidgets(
+      'DarkEtherShell preserves TextField focus and hides/restores dock when soft keyboard opens and closes',
+      (tester) async {
+        final viewInsetsNotifier = ValueNotifier<EdgeInsets>(EdgeInsets.zero);
+        addTearDown(viewInsetsNotifier.dispose);
+
+        final shell = DarkEtherShell(
+          libraryTab: const LibraryScreen(),
+          playlistsTab: const PlaylistsScreen(),
+          importerTab: const ImporterScreen(),
+          settingsTab: const SettingsScreen(),
+          miniPlayer: const MiniPlayerBar(),
+        );
+
+        await pumpAtViewport(
+          tester,
+          const Size(393, 873),
+          wrapWithScope(
+            ValueListenableBuilder<EdgeInsets>(
+              valueListenable: viewInsetsNotifier,
+              builder: (context, insets, child) {
+                return MediaQuery(
+                  data: MediaQuery.of(context).copyWith(
+                    // Simulate HyperOS status bar + soft keyboard dropping
+                    // available height below 520px (873 - 36 - 340 = 497).
+                    padding: const EdgeInsets.only(top: 36),
+                    viewInsets: insets,
+                  ),
+                  child: child!,
+                );
+              },
+              child: shell,
+            ),
+          ),
+        );
+
+        expect(find.byKey(const Key('darkether_bottom_dock')), findsOneWidget);
+        expect(find.byKey(const Key('mini_player_bar')), findsOneWidget);
+
+        // 1. Focus LibraryScreen search TextField and open soft keyboard.
+        final libraryField = find.byType(TextField).first;
+        await tester.tap(libraryField);
+        await tester.pump();
+
+        EditableText libraryEditable() => tester.widget<EditableText>(
+              find.descendant(
+                of: libraryField,
+                matching: find.byType(EditableText),
+              ),
+            );
+        expect(libraryEditable().focusNode.hasPrimaryFocus, isTrue);
+
+        // Simulate Android IME opening with 340px bottom inset.
+        viewInsetsNotifier.value = const EdgeInsets.only(bottom: 340);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        // Focus stays intact, dock & mini-player hide cleanly, 0 overflow.
+        expect(libraryEditable().focusNode.hasPrimaryFocus, isTrue);
+        expect(find.byKey(const Key('darkether_bottom_dock')), findsNothing);
+        expect(find.byKey(const Key('mini_player_bar')), findsNothing);
+        expect(tester.takeException(), isNull);
+
+        // Enter text while keyboard is open without losing focus.
+        await tester.enterText(libraryField, 'Synthwave');
+        await tester.pump();
+        expect(libraryEditable().focusNode.hasPrimaryFocus, isTrue);
+        expect(find.text('Synthwave'), findsAtLeastNWidgets(1));
+        expect(tester.takeException(), isNull);
+
+        // Close soft keyboard -> dock & mini-player reappear cleanly.
+        viewInsetsNotifier.value = EdgeInsets.zero;
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(find.byKey(const Key('darkether_bottom_dock')), findsOneWidget);
+        expect(find.byKey(const Key('mini_player_bar')), findsOneWidget);
+
+        // 2. Switch to ImporterScreen, focus URL TextField and open keyboard.
+        await tester.tap(find.byIcon(Icons.download_for_offline_outlined));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        final urlField = find.byType(TextField).first;
+        await tester.tap(urlField);
+        await tester.pump();
+
+        EditableText urlEditable() => tester.widget<EditableText>(
+              find.descendant(
+                of: urlField,
+                matching: find.byType(EditableText),
+              ),
+            );
+        expect(urlEditable().focusNode.hasPrimaryFocus, isTrue);
+
+        viewInsetsNotifier.value = const EdgeInsets.only(bottom: 340);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        expect(urlEditable().focusNode.hasPrimaryFocus, isTrue);
+        expect(find.byKey(const Key('darkether_bottom_dock')), findsNothing);
+        expect(tester.takeException(), isNull);
+
+        const sampleUrl = 'https://youtu.be/dQw4w9WgXcQ';
+        await tester.enterText(urlField, sampleUrl);
+        await tester.pump();
+        expect(urlEditable().focusNode.hasPrimaryFocus, isTrue);
+        expect(find.text(sampleUrl), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // Close keyboard again -> dock reappears cleanly.
+        viewInsetsNotifier.value = EdgeInsets.zero;
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(find.byKey(const Key('darkether_bottom_dock')), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 
   group('Controlled animations pause on !isPlaying and background AppLifecycleState', () {

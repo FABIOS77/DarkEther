@@ -165,9 +165,14 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
         ref.watch(playbackStateProvider).asData?.value.isPlaying ?? false;
     final batteryGuide = ref.watch(xiaomiBatteryGuideProvider).asData?.value;
 
+    final bottomInset = DarkEtherResponsive.bottomInsetOf(context);
+
     return LayoutBuilder(
       builder: (context, constraints) {
-        final mode = DarkEtherResponsive.modeFor(constraints);
+        final mode = DarkEtherResponsive.modeFor(
+          constraints,
+          bottomInset: bottomInset,
+        );
         final compact = mode == DarkEtherLayoutMode.floatingCompact;
         final isLandscape = mode == DarkEtherLayoutMode.splitLandscape;
         final horizontalPadding = compact ? 10.0 : 16.0;
@@ -483,7 +488,9 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                       horizontalPadding,
                       compact ? 8 : 12,
                       horizontalPadding,
-                      compact ? 24 : (isLandscape ? 32 : 168),
+                      compact || bottomInset > 0
+                          ? 24
+                          : (isLandscape ? 32 : 168),
                     ),
                     sliver: SliverList.separated(
                       itemCount: tracks.length,

@@ -67,6 +67,7 @@ class DarkEtherShell extends StatefulWidget {
 }
 
 class _DarkEtherShellState extends State<DarkEtherShell> {
+  final GlobalKey _contentKey = GlobalKey();
   late int _selectedIndex;
 
   int get _activeIndex => (widget.selectedIndex ?? _selectedIndex)
@@ -102,6 +103,8 @@ class _DarkEtherShellState extends State<DarkEtherShell> {
   @override
   Widget build(BuildContext context) {
     final colors = context.darkEtherColors;
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final isKeyboardOpen = bottomInset > 0;
     final pages = <Widget>[
       widget.libraryTab,
       widget.playlistsTab,
@@ -111,105 +114,114 @@ class _DarkEtherShellState extends State<DarkEtherShell> {
 
     return Scaffold(
       backgroundColor: colors.obsidianBg,
-      body: SafeArea(
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final mode = DarkEtherResponsive.modeFor(constraints);
-            final isShort = DarkEtherResponsive.isShortHeight(constraints);
-
-            final activeContent = IndexedStack(
-              index: _activeIndex,
-              children: pages,
-            );
-
-            if (mode == DarkEtherLayoutMode.splitLandscape) {
-              return Row(
-                children: <Widget>[
-                  _LandscapeNavigationRail(
-                    selectedIndex: _activeIndex,
-                    isShortHeight: isShort,
-                    onDestinationSelected: _selectTab,
-                  ),
-                  VerticalDivider(
-                    width: 1,
-                    thickness: 1,
-                    color: colors.surfaceBorder,
-                  ),
-                  Expanded(
-                    child: Column(
-                      children: <Widget>[
-                        Expanded(child: activeContent),
-                        if (widget.miniPlayer != null)
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
-                            child: widget.miniPlayer!,
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
+      body: DarkEtherKeyboardInsetScope(
+        bottomInset: bottomInset,
+        child: SafeArea(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final mode = DarkEtherResponsive.modeFor(
+                constraints,
+                bottomInset: bottomInset,
               );
-            }
+              final isShort = DarkEtherResponsive.isShortHeight(constraints);
 
-            if (mode == DarkEtherLayoutMode.floatingCompact) {
-              return Column(
-                children: <Widget>[
-                  Expanded(child: activeContent),
-                  if (widget.miniPlayer != null)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(6, 2, 6, 4),
-                      child: widget.miniPlayer!,
-                    ),
-                  _FloatingCompactNavBar(
-                    selectedIndex: _activeIndex,
-                    onDestinationSelected: _selectTab,
-                  ),
-                ],
+              final activeContent = IndexedStack(
+                key: _contentKey,
+                index: _activeIndex,
+                children: pages,
               );
-            }
 
-            return Stack(
-              children: <Widget>[
-                Positioned.fill(child: activeContent),
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: <Color>[
-                          colors.obsidianBg.withValues(alpha: 0.0),
-                          colors.obsidianBg.withValues(alpha: 0.72),
-                          colors.obsidianBg.withValues(alpha: 0.94),
+              if (mode == DarkEtherLayoutMode.splitLandscape) {
+                return Row(
+                  children: <Widget>[
+                    _LandscapeNavigationRail(
+                      selectedIndex: _activeIndex,
+                      isShortHeight: isShort,
+                      onDestinationSelected: _selectTab,
+                    ),
+                    VerticalDivider(
+                      width: 1,
+                      thickness: 1,
+                      color: colors.surfaceBorder,
+                    ),
+                    Expanded(
+                      child: Column(
+                        children: <Widget>[
+                          Expanded(child: activeContent),
+                          if (!isKeyboardOpen && widget.miniPlayer != null)
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
+                              child: widget.miniPlayer!,
+                            ),
                         ],
-                        stops: const <double>[0.0, 0.45, 1.0],
                       ),
                     ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        if (widget.miniPlayer != null)
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-                            child: widget.miniPlayer!,
-                          ),
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                          child: _DarkEtherGlassNavDock(
-                            selectedIndex: _activeIndex,
-                            onDestinationSelected: _selectTab,
+                  ],
+                );
+              }
+
+              if (mode == DarkEtherLayoutMode.floatingCompact) {
+                return Column(
+                  children: <Widget>[
+                    Expanded(child: activeContent),
+                    if (!isKeyboardOpen && widget.miniPlayer != null)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(6, 2, 6, 4),
+                        child: widget.miniPlayer!,
+                      ),
+                    if (!isKeyboardOpen)
+                      _FloatingCompactNavBar(
+                        selectedIndex: _activeIndex,
+                        onDestinationSelected: _selectTab,
+                      ),
+                  ],
+                );
+              }
+
+              return Stack(
+                children: <Widget>[
+                  Positioned.fill(child: activeContent),
+                  if (!isKeyboardOpen)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: <Color>[
+                              colors.obsidianBg.withValues(alpha: 0.0),
+                              colors.obsidianBg.withValues(alpha: 0.72),
+                              colors.obsidianBg.withValues(alpha: 0.94),
+                            ],
+                            stops: const <double>[0.0, 0.45, 1.0],
                           ),
                         ),
-                      ],
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            if (widget.miniPlayer != null)
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                                child: widget.miniPlayer!,
+                              ),
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                              child: _DarkEtherGlassNavDock(
+                                selectedIndex: _activeIndex,
+                                onDestinationSelected: _selectTab,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
-                  ),
-                ),
-              ],
-            );
-          },
+                ],
+              );
+            },
+          ),
         ),
       ),
     );

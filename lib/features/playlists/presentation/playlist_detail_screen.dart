@@ -48,6 +48,7 @@ class PlaylistDetailScreen extends ConsumerWidget {
     final colors = context.darkEtherColors;
     final textTheme = Theme.of(context).textTheme;
     final pathResolver = ref.watch(mediaPathResolverProvider);
+    final bottomInset = DarkEtherResponsive.bottomInsetOf(context);
 
     final playlistsAsync = ref.watch(playlistsProvider);
     final activePlaylist = playlistsAsync.asData?.value
@@ -89,7 +90,10 @@ class PlaylistDetailScreen extends ConsumerWidget {
       ),
       body: LayoutBuilder(
         builder: (context, constraints) {
-          final mode = DarkEtherResponsive.modeFor(constraints);
+          final mode = DarkEtherResponsive.modeFor(
+            constraints,
+            bottomInset: bottomInset,
+          );
           final compact = mode == DarkEtherLayoutMode.floatingCompact;
 
           return tracksAsync.when(

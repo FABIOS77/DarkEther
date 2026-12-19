@@ -56,9 +56,14 @@ class _PlaylistsScreenState extends ConsumerState<PlaylistsScreen> {
     final countsAsync = ref.watch(playlistTrackCountsProvider);
     final trackCounts = countsAsync.asData?.value ?? const <String, int>{};
 
+    final bottomInset = DarkEtherResponsive.bottomInsetOf(context);
+
     return LayoutBuilder(
       builder: (context, constraints) {
-        final mode = DarkEtherResponsive.modeFor(constraints);
+        final mode = DarkEtherResponsive.modeFor(
+          constraints,
+          bottomInset: bottomInset,
+        );
         final compact = mode == DarkEtherLayoutMode.floatingCompact;
         final isLandscape = mode == DarkEtherLayoutMode.splitLandscape;
 

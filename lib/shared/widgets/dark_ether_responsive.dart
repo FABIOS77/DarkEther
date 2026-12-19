@@ -16,6 +16,30 @@ enum DarkEtherLayoutMode {
   splitLandscape,
 }
 
+/// Propagates the window's bottom keyboard inset past [Scaffold] (which strips
+/// `MediaQuery.viewInsets.bottom` from its `body`) so inner tab screens keep
+/// their responsive layout mode stable while the soft keyboard is open.
+class DarkEtherKeyboardInsetScope extends InheritedWidget {
+  const DarkEtherKeyboardInsetScope({
+    super.key,
+    required this.bottomInset,
+    required super.child,
+  });
+
+  final double bottomInset;
+
+  static double? maybeOf(BuildContext context) {
+    return context
+        .dependOnInheritedWidgetOfExactType<DarkEtherKeyboardInsetScope>()
+        ?.bottomInset;
+  }
+
+  @override
+  bool updateShouldNotify(DarkEtherKeyboardInsetScope oldWidget) {
+    return oldWidget.bottomInset != bottomInset;
+  }
+}
+
 /// Evaluates Xiaomi / HyperOS responsive layout modes from [BoxConstraints].
 ///
 /// Always prefers [LayoutBuilder] constraints rather than fixed `MediaQuery`
@@ -27,15 +51,35 @@ abstract final class DarkEtherResponsive {
   static const double landscapeWidthThreshold = 600;
   static const double landscapeAspectRatioThreshold = 1.1;
 
+  /// Reads the active soft-keyboard bottom inset from [MediaQuery] or an
+  /// enclosing [DarkEtherKeyboardInsetScope] (needed inside [Scaffold.body],
+  /// where [Scaffold] consumes `MediaQuery.viewInsets.bottom`).
+  static double bottomInsetOf(BuildContext context) {
+    final mediaInset = MediaQuery.viewInsetsOf(context).bottom;
+    if (mediaInset > 0) {
+      return mediaInset;
+    }
+    return DarkEtherKeyboardInsetScope.maybeOf(context) ?? 0.0;
+  }
+
   /// Determines the active [DarkEtherLayoutMode] from [constraints].
+  ///
+  /// Pass [bottomInset] (`MediaQuery.viewInsetsOf(context).bottom` or
+  /// [bottomInsetOf]) so opening the soft keyboard does not shrink
+  /// [effectiveHeight] below [compactHeightThreshold] and falsely switch layout
+  /// modes.
   ///
   /// Split-screen / landscape is evaluated first so wide short split panes
   /// (such as `640 x 360`) enter split-view with `NavigationRail` rather than
   /// collapsing into narrow floating-window mode.
-  static DarkEtherLayoutMode modeFor(BoxConstraints constraints) {
+  static DarkEtherLayoutMode modeFor(
+    BoxConstraints constraints, {
+    double bottomInset = 0,
+  }) {
     final width = constraints.maxWidth.isFinite ? constraints.maxWidth : 393.0;
     final height = constraints.maxHeight.isFinite ? constraints.maxHeight : 873.0;
-    final safeHeight = height <= 0 ? 1.0 : height;
+    final effectiveHeight = height + (bottomInset > 0 ? bottomInset : 0.0);
+    final safeHeight = effectiveHeight <= 0 ? 1.0 : effectiveHeight;
     final aspectRatio = width / safeHeight;
 
     if (width >= landscapeWidthThreshold &&
@@ -43,7 +87,8 @@ abstract final class DarkEtherResponsive {
       return DarkEtherLayoutMode.splitLandscape;
     }
 
-    if (height < compactHeightThreshold || width < compactWidthThreshold) {
+    if (effectiveHeight < compactHeightThreshold ||
+        width < compactWidthThreshold) {
       return DarkEtherLayoutMode.floatingCompact;
     }
 

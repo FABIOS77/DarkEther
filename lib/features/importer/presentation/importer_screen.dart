@@ -174,9 +174,14 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
     final detectedPlatform =
         SupportedMediaFormats.detectSupportedRemotePlatform(_urlController.text);
 
+    final bottomInset = DarkEtherResponsive.bottomInsetOf(context);
+
     return LayoutBuilder(
       builder: (context, constraints) {
-        final mode = DarkEtherResponsive.modeFor(constraints);
+        final mode = DarkEtherResponsive.modeFor(
+          constraints,
+          bottomInset: bottomInset,
+        );
         final compact = mode == DarkEtherLayoutMode.floatingCompact;
         final isLandscape = mode == DarkEtherLayoutMode.splitLandscape;
         final pad = compact ? 10.0 : 16.0;
@@ -313,7 +318,7 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
             pad,
             compact ? 10 : 14,
             pad,
-            compact ? 28 : 168,
+            compact || bottomInset > 0 ? 28 : 168,
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
