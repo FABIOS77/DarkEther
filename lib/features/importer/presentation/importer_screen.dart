@@ -184,7 +184,7 @@ class _ImporterScreenState extends ConsumerState<ImporterScreen> {
         final header = Row(
           children: <Widget>[
             DarkEtherSectionIcon(
-              icon: Icons.cloud_download_rounded,
+              icon: Icons.download_rounded,
               compact: compact,
             ),
             SizedBox(width: compact ? 10 : 12),

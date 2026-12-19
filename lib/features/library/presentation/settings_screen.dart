@@ -49,7 +49,7 @@ class SettingsScreen extends ConsumerWidget {
             Row(
               children: <Widget>[
                 DarkEtherSectionIcon(
-                  icon: Icons.settings_rounded,
+                  icon: Icons.tune_rounded,
                   compact: compact,
                 ),
                 SizedBox(width: compact ? 10 : 12),
