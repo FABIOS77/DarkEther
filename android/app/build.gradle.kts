@@ -22,12 +22,20 @@ android {
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.darkether.darkether"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = flutter.minSdkVersion
+        // Minimum SDK 24 required by youtubedl-android + FFmpeg native runtime.
+        minSdk = 24
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+    }
+
+    packaging {
+        jniLibs {
+            // Required by youtubedl-android so bundled Python/FFmpeg native binaries extract on install.
+            useLegacyPackaging = true
+            // Prevent llvm-strip warnings on zip archives packaged as *.zip.so by youtubedl-android.
+            keepDebugSymbols += setOf("**/libpython.zip.so", "**/libffmpeg.zip.so")
+        }
     }
 
     buildTypes {
@@ -37,6 +45,12 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
     }
+}
+
+dependencies {
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }
 
 flutter {

@@ -6,6 +6,7 @@ import 'package:darkether/app/router.dart';
 import 'package:darkether/core/database/dark_ether_database.dart';
 import 'package:darkether/core/storage/media_path_resolver.dart';
 import 'package:darkether/core/theme/dark_ether_theme.dart';
+import 'package:darkether/features/player/application/player_providers.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -13,13 +14,18 @@ Future<void> main() async {
   final mediaPathResolver = await MediaPathResolver.create();
   final database = DarkEtherDatabase();
   await database.open();
+  final audioHandler = await initDarkEtherAudioHandler(
+    pathResolver: mediaPathResolver,
+    database: database,
+  );
 
   runApp(
     ProviderScope(
-      overrides: [
-        mediaPathResolverProvider.overrideWithValue(mediaPathResolver),
-        darkEtherDatabaseProvider.overrideWithValue(database),
-      ],
+      overrides: buildDarkEtherOverrides(
+        mediaPathResolver: mediaPathResolver,
+        database: database,
+        audioHandler: audioHandler,
+      ),
       child: const DarkEtherApp(),
     ),
   );
@@ -43,6 +49,5 @@ class DarkEtherApp extends StatelessWidget {
   }
 }
 
-/// Compatibility alias preserving the default Flutter template test symbol
-/// without modifying files outside Wave 0 scope.
+/// Compatibility alias for template/integration tests referencing `MyApp`.
 typedef MyApp = DarkEtherApp;

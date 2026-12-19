@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Monochrome notification small icon for DarkEther (Android status bar,
+  lockscreen, and Xiaomi HyperIsland). Uses pure white (#FFFFFFFF) with
+  negative-space facet cuts so Android's alpha-only tint mask preserves
+  the faceted DarkEther triangle silhouette crisply at 24dp.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <!-- Left crystalline facet -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M11.35,3.2 L3.2,19.1 L11.35,13.45 Z" />
+
+    <!-- Right crystalline facet -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12.65,3.2 L20.8,19.1 L12.65,13.45 Z" />
+
+    <!-- Bottom base facet -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4.2,20.4 L19.8,20.4 L12,14.9 Z" />
+</vector>
