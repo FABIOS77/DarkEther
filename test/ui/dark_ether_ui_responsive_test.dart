@@ -25,6 +25,7 @@ import 'package:darkether/features/playlists/application/playlist_providers.dart
 import 'package:darkether/features/playlists/domain/playlist_repository.dart';
 import 'package:darkether/features/playlists/presentation/playlist_detail_screen.dart';
 import 'package:darkether/features/playlists/presentation/playlists_screen.dart';
+import 'package:darkether/shared/widgets/dark_ether_branding.dart';
 import 'package:darkether/shared/widgets/dark_ether_responsive.dart';
 import 'package:darkether/shared/widgets/dark_ether_shell.dart';
 import 'package:darkether/shared/widgets/ether_aura_background.dart';
@@ -391,7 +392,7 @@ void main() {
       expect(find.text('Verificado'), findsOneWidget);
 
       // Scroll to the bottom brand card to verify the OTA patch version label.
-      final otaLabel = find.text('DarkEther v1.0.1+2 · Shorebird OTA Ready');
+      final otaLabel = find.text('DarkEther v1.0.1+2 · Patch 1 (Artwork Sync Fix)');
       await tester.dragUntilVisible(
         otaLabel,
         find.byType(ListView),
@@ -546,6 +547,143 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 120));
         expect(find.byKey(const Key('darkether_bottom_dock')), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'FullScreenPlayerScreen keeps artwork PageView synced across keyboard insets and multi-window resizes',
+      (tester) async {
+        final queueWithArt = <Track>[
+          tracks[0].copyWith(relativeArtworkPath: 'artwork/trk-1.jpg'),
+          tracks[1].copyWith(relativeArtworkPath: 'artwork/trk-2.jpg'),
+          tracks[2].copyWith(relativeArtworkPath: 'artwork/trk-3.jpg'),
+        ];
+        final localAudio = FakeDarkEtherAudioController(
+          initialQueue: queueWithArt,
+          initialTrack: queueWithArt[0],
+          initiallyPlaying: true,
+        );
+        addTearDown(localAudio.dispose);
+
+        final viewInsetsNotifier = ValueNotifier<EdgeInsets>(EdgeInsets.zero);
+        addTearDown(viewInsetsNotifier.dispose);
+
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(393, 873);
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              mediaPathResolverProvider.overrideWithValue(pathResolver),
+              libraryRepositoryProvider.overrideWithValue(
+                InMemoryLibraryRepository(queueWithArt),
+              ),
+              playlistRepositoryProvider.overrideWithValue(playlistRepo),
+              audioEngineControllerProvider.overrideWithValue(localAudio),
+              extractorGatewayProvider.overrideWithValue(extractorGateway),
+            ],
+            child: MaterialApp(
+              theme: DarkEtherTheme.dark(),
+              home: ValueListenableBuilder<EdgeInsets>(
+                valueListenable: viewInsetsNotifier,
+                builder: (context, insets, child) {
+                  return MediaQuery(
+                    data: MediaQuery.of(context).copyWith(
+                      padding: const EdgeInsets.only(top: 36),
+                      viewInsets: insets,
+                    ),
+                    child: child!,
+                  );
+                },
+                child: const FullScreenPlayerScreen(),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        double currentPagerPage() {
+          final pageView = tester.widget<PageView>(find.byType(PageView));
+          return pageView.controller!.page!;
+        }
+
+        // Starts at index 0 (Track A).
+        expect(currentPagerPage(), closeTo(0.0, 0.01));
+        expect(find.text(queueWithArt[0].title), findsAtLeastNWidgets(1));
+
+        // 1. Advance to index 1 (Track B) and verify artwork corresponds to Track B.
+        await tester.tap(find.byKey(const Key('player_next_button')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        expect(localAudio.skipNextCalls, 1);
+        expect(localAudio.skipPreviousCalls, 0);
+        expect(currentPagerPage(), closeTo(1.0, 0.01));
+        expect(find.text(queueWithArt[1].title), findsAtLeastNWidgets(1));
+        expect(
+          tester
+              .widgetList<DarkEtherArtwork>(find.byType(DarkEtherArtwork))
+              .any((art) => art.relativePath == 'artwork/trk-2.jpg'),
+          isTrue,
+        );
+
+        // 2. Simulate soft keyboard opening from TrackEditorSheet (bottom=340) & closing.
+        viewInsetsNotifier.value = const EdgeInsets.only(bottom: 340);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        expect(currentPagerPage(), closeTo(1.0, 0.01));
+        expect(localAudio.skipPreviousCalls, 0);
+        expect(tester.takeException(), isNull);
+
+        viewInsetsNotifier.value = EdgeInsets.zero;
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        expect(currentPagerPage(), closeTo(1.0, 0.01));
+        expect(localAudio.skipPreviousCalls, 0);
+        expect(tester.takeException(), isNull);
+
+        // 3. Simulate real Xiaomi multi-window resize: 393x873 -> 280x440 -> 393x873.
+        tester.view.physicalSize = const Size(280, 440);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        expect(currentPagerPage(), closeTo(1.0, 0.01));
+        expect(find.text(queueWithArt[1].title), findsAtLeastNWidgets(1));
+        expect(localAudio.skipPreviousCalls, 0);
+        expect(tester.takeException(), isNull);
+
+        tester.view.physicalSize = const Size(393, 873);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        expect(currentPagerPage(), closeTo(1.0, 0.01));
+        expect(find.text(queueWithArt[1].title), findsAtLeastNWidgets(1));
+        expect(localAudio.skipPreviousCalls, 0);
+        expect(tester.takeException(), isNull);
+
+        // 4. Advance to next track -> cleanly reaches index 2 (Track C) with zero desync.
+        await tester.tap(find.byKey(const Key('player_next_button')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        expect(localAudio.skipNextCalls, 2);
+        expect(localAudio.skipPreviousCalls, 0);
+        expect(currentPagerPage(), closeTo(2.0, 0.01));
+        expect(find.text(queueWithArt[2].title), findsAtLeastNWidgets(1));
+        expect(
+          tester
+              .widgetList<DarkEtherArtwork>(find.byType(DarkEtherArtwork))
+              .any((art) => art.relativePath == 'artwork/trk-3.jpg'),
+          isTrue,
+        );
         expect(tester.takeException(), isNull);
       },
     );

@@ -65,7 +65,9 @@ class FullScreenPlayerScreen extends ConsumerStatefulWidget {
 
 class _FullScreenPlayerScreenState
     extends ConsumerState<FullScreenPlayerScreen> {
+  final GlobalKey _artworkPagerKey = GlobalKey();
   PageController? _pageController;
+  DarkEtherLayoutMode? _lastLayoutMode;
   int _syncedQueueIndex = 0;
   bool _isSyncingPage = false;
   double? _draggingSliderMs;
@@ -76,34 +78,62 @@ class _FullScreenPlayerScreenState
     super.dispose();
   }
 
-  PageController _ensurePageController(int activeIndex) {
+  PageController _ensurePageController(
+    int activeIndex,
+    DarkEtherLayoutMode mode,
+  ) {
     if (_pageController == null) {
       _syncedQueueIndex = activeIndex;
+      _lastLayoutMode = mode;
       _pageController = PageController(initialPage: activeIndex);
       return _pageController!;
     }
 
-    if (_syncedQueueIndex != activeIndex) {
-      _syncedQueueIndex = activeIndex;
+    final controller = _pageController!;
+    final indexChanged = _syncedQueueIndex != activeIndex;
+    final modeChanged = _lastLayoutMode != mode;
+    final isUserScrolling = controller.hasClients &&
+        controller.positions.length == 1 &&
+        controller.position.isScrollingNotifier.value;
+    final pageDesynced = controller.hasClients &&
+        controller.positions.length == 1 &&
+        !isUserScrolling &&
+        controller.page?.round() != activeIndex;
+
+    _syncedQueueIndex = activeIndex;
+    _lastLayoutMode = mode;
+
+    if (indexChanged || modeChanged || pageDesynced) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        final controller = _pageController;
-        if (!mounted || controller == null || !controller.hasClients) return;
-        final currentPage = controller.page?.round();
-        if (currentPage == activeIndex) return;
+        final activeController = _pageController;
+        if (!mounted ||
+            activeController == null ||
+            !activeController.hasClients ||
+            activeController.positions.length != 1) {
+          return;
+        }
+        final targetIndex = _syncedQueueIndex;
+        final currentPage = activeController.page;
+        if (currentPage != null && (currentPage - targetIndex).abs() < 0.01) {
+          return;
+        }
         _isSyncingPage = true;
-        controller.jumpToPage(activeIndex);
-        _isSyncingPage = false;
+        try {
+          activeController.jumpToPage(targetIndex);
+        } finally {
+          _isSyncingPage = false;
+        }
       });
     }
-    return _pageController!;
+    return controller;
   }
 
   void _handlePageChanged(
     int newIndex,
     List<Track> queue,
-    int currentIndex,
   ) {
     if (_isSyncingPage || queue.isEmpty) return;
+    final currentIndex = _syncedQueueIndex;
     if (newIndex == currentIndex) return;
 
     final audio = ref.read(audioEngineControllerProvider);
@@ -161,7 +191,7 @@ class _FullScreenPlayerScreenState
       }
     }
 
-    final pageController = _ensurePageController(activeIndex);
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     final totalDuration = playbackState.duration ??
         currentTrack?.duration ??
         Duration.zero;
@@ -179,13 +209,17 @@ class _FullScreenPlayerScreenState
 
     return Scaffold(
       backgroundColor: colors.obsidianBg,
+      resizeToAvoidBottomInset: false,
       body: EtherAuraBackground(
         isPlaying: playbackState.isPlaying,
         dominantColor: dominantColor,
         child: SafeArea(
           child: LayoutBuilder(
             builder: (context, constraints) {
-              final mode = DarkEtherResponsive.modeFor(constraints);
+              final mode = DarkEtherResponsive.modeFor(
+                constraints,
+                bottomInset: bottomInset,
+              );
 
               if (currentTrack == null) {
                 return _EmptyPlayerView(
@@ -193,7 +227,10 @@ class _FullScreenPlayerScreenState
                 );
               }
 
+              final pageController = _ensurePageController(activeIndex, mode);
+
               final artworkPager = _SwipeableArtworkPager(
+                key: _artworkPagerKey,
                 controller: pageController,
                 queue: effectiveQueue,
                 activeIndex: activeIndex,
@@ -205,7 +242,7 @@ class _FullScreenPlayerScreenState
                 envelope: envelope,
                 compact: mode == DarkEtherLayoutMode.floatingCompact,
                 onPageChanged: (index) =>
-                    _handlePageChanged(index, effectiveQueue, activeIndex),
+                    _handlePageChanged(index, effectiveQueue),
               );
 
               final seekBar = _InteractiveSeekBar(
@@ -764,6 +801,7 @@ class _SplitLandscapePlayerLayout extends StatelessWidget {
 
 class _SwipeableArtworkPager extends StatelessWidget {
   const _SwipeableArtworkPager({
+    super.key,
     required this.controller,
     required this.queue,
     required this.activeIndex,
