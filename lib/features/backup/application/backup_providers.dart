@@ -11,12 +11,13 @@ import 'package:sqflite/sqflite.dart' as sqflite;
 
 import 'package:darkether/app/di.dart';
 import 'package:darkether/core/contracts/backup_service.dart';
+import 'package:darkether/core/models/playlist.dart';
 import 'package:darkether/features/backup/data/backup_transfer_helper.dart';
 import 'package:darkether/features/backup/data/dark_ether_backup_service.dart';
 import 'package:darkether/features/backup/domain/backup_models.dart';
 
 /// Application version string embedded inside `manifest.json`.
-final backupAppVersionProvider = Provider<String>((ref) => '1.0.0');
+final backupAppVersionProvider = Provider<String>((ref) => '1.0.1');
 
 /// Loader for `SharedPreferences`, overridable in tests.
 final backupSharedPreferencesLoaderProvider = Provider<SharedPreferencesLoader>(
@@ -247,8 +248,69 @@ class BackupController extends Notifier<BackupOperationState> {
     }
   }
 
+  /// Exports a single playlist bundle (`.darkether` with `kind: "playlist_bundle"`).
+  Future<BackupExportResult?> exportPlaylistBundle({
+    required Playlist playlist,
+    String? customPath,
+  }) async {
+    if (state.isBusy) return null;
+
+    final service = ref.read(darkEtherBackupServiceProvider);
+    final exportDirLoader = ref.read(backupExportDirectoryProvider);
+
+    state = state.copyWith(
+      status: BackupOperationStatus.exporting,
+      clearErrorMessage: true,
+      clearStatusMessage: true,
+      clearSavedFolderPath: true,
+      progress: BackupProgress(
+        operation: BackupOperationKind.export,
+        stage: BackupStage.preparing,
+        progress: 0.02,
+        message: 'Preparando exportación de "${playlist.name}"...',
+      ),
+    );
+
+    try {
+      final destinationPath = customPath ??
+          p.join(
+            (await exportDirLoader()).path,
+            DarkEtherBackupService.buildPlaylistBundleFileName(playlist.name),
+          );
+
+      final result = await service.exportPlaylistBundle(
+        playlistId: playlist.id,
+        destinationPath: destinationPath,
+        onProgress: (progress) {
+          state = state.copyWith(progress: progress);
+        },
+      );
+
+      state = state.copyWith(
+        status: BackupOperationStatus.success,
+        lastExport: result,
+        statusMessage:
+            'Playlist lista: ${p.basename(result.archivePath)} '
+            '(${formatBackupBytes(result.sizeBytes)})',
+        clearErrorMessage: true,
+      );
+      return result;
+    } catch (error) {
+      state = state.copyWith(
+        status: BackupOperationStatus.error,
+        errorMessage: _friendlyError(error),
+        clearStatusMessage: true,
+      );
+      return null;
+    }
+  }
+
   /// Shares the last exported archive (or [archivePath]) via the native share sheet.
-  Future<ShareResultStatus?> shareBackup({String? archivePath}) async {
+  Future<ShareResultStatus?> shareBackup({
+    String? archivePath,
+    String? subject,
+    String? text,
+  }) async {
     final targetPath = archivePath ?? state.lastExport?.archivePath;
     if (targetPath == null || targetPath.isEmpty || state.isBusy) {
       return null;
@@ -261,7 +323,11 @@ class BackupController extends Notifier<BackupOperationState> {
     );
 
     try {
-      final status = await helper.shareBackup(archivePath: targetPath);
+      final status = await helper.shareBackup(
+        archivePath: targetPath,
+        subject: subject,
+        text: text,
+      );
       state = state.copyWith(
         status: BackupOperationStatus.success,
         statusMessage: status == ShareResultStatus.dismissed
@@ -415,6 +481,130 @@ class BackupController extends Notifier<BackupOperationState> {
         clearErrorMessage: true,
       );
       return summary;
+    } catch (error) {
+      state = state.copyWith(
+        status: BackupOperationStatus.error,
+        errorMessage: _friendlyError(error),
+        clearStatusMessage: true,
+      );
+      return null;
+    }
+  }
+
+  /// Non-destructively merges a shared `playlist_bundle` `.darkether` archive
+  /// and triggers hot-reload callbacks across library, playlists, and metrics.
+  Future<BackupMergeSummary?> mergePlaylistBundle({
+    required String archivePath,
+    PlaylistMergeStrategy strategy = PlaylistMergeStrategy.createIfNameExists,
+    Future<void> Function(BackupImportSummary)? onAfterRestore,
+  }) async {
+    if (state.isBusy) return null;
+
+    final service = ref.read(darkEtherBackupServiceProvider);
+    final defaultAfterRestore = ref.read(backupAfterRestoreCallbackProvider);
+
+    state = state.copyWith(
+      status: BackupOperationStatus.importing,
+      clearErrorMessage: true,
+      clearStatusMessage: true,
+      progress: const BackupProgress(
+        operation: BackupOperationKind.import,
+        stage: BackupStage.preparing,
+        progress: 0.02,
+        message: 'Integrando playlist compartida...',
+      ),
+    );
+
+    try {
+      final mergeSummary = await service.mergePlaylistBundle(
+        archivePath: archivePath,
+        strategy: strategy,
+        onProgress: (progress) {
+          state = state.copyWith(progress: progress);
+        },
+      );
+
+      final importSummary = mergeSummary.toImportSummary();
+      ref.invalidate(backupStorageMetricsProvider);
+      if (defaultAfterRestore != null) {
+        await defaultAfterRestore(importSummary);
+      }
+      if (onAfterRestore != null) {
+        await onAfterRestore(importSummary);
+      }
+
+      final name = mergeSummary.targetPlaylistName ?? 'Playlist';
+      final reusedNote = mergeSummary.reusedTracks > 0
+          ? ', ${mergeSummary.reusedTracks} ya existentes'
+          : '';
+      state = state.copyWith(
+        status: BackupOperationStatus.success,
+        lastImport: importSummary,
+        statusMessage:
+            'Playlist "$name" integrada (${mergeSummary.addedTracks} pistas nuevas$reusedNote).',
+        clearErrorMessage: true,
+      );
+      return mergeSummary;
+    } catch (error) {
+      state = state.copyWith(
+        status: BackupOperationStatus.error,
+        errorMessage: _friendlyError(error),
+        clearStatusMessage: true,
+      );
+      return null;
+    }
+  }
+
+  /// Non-destructively merges a `full_backup` `.darkether` archive into the
+  /// current library without replacing existing playlists or tracks.
+  Future<BackupMergeSummary?> mergeFullBackup({
+    required String archivePath,
+    Future<void> Function(BackupImportSummary)? onAfterRestore,
+  }) async {
+    if (state.isBusy) return null;
+
+    final service = ref.read(darkEtherBackupServiceProvider);
+    final defaultAfterRestore = ref.read(backupAfterRestoreCallbackProvider);
+
+    state = state.copyWith(
+      status: BackupOperationStatus.importing,
+      clearErrorMessage: true,
+      clearStatusMessage: true,
+      progress: const BackupProgress(
+        operation: BackupOperationKind.import,
+        stage: BackupStage.preparing,
+        progress: 0.02,
+        message: 'Combinando respaldo con tu biblioteca actual...',
+      ),
+    );
+
+    try {
+      final mergeSummary = await service.mergeFullBackup(
+        archivePath: archivePath,
+        onProgress: (progress) {
+          state = state.copyWith(progress: progress);
+        },
+      );
+
+      final importSummary = mergeSummary.toImportSummary();
+      ref.invalidate(backupStorageMetricsProvider);
+      if (defaultAfterRestore != null) {
+        await defaultAfterRestore(importSummary);
+      }
+      if (onAfterRestore != null) {
+        await onAfterRestore(importSummary);
+      }
+
+      state = state.copyWith(
+        status: BackupOperationStatus.success,
+        lastImport: importSummary,
+        statusMessage:
+            'Combinación lista: ${mergeSummary.addedTracks} pistas nuevas, '
+            '${mergeSummary.reusedTracks} deduplicadas y '
+            '${mergeSummary.addedPlaylists} playlists añadidas.',
+        clearErrorMessage: true,
+      );
+      return mergeSummary;
     } catch (error) {
       state = state.copyWith(
         status: BackupOperationStatus.error,

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'package:darkether/features/backup/application/incoming_archive_listener.dart';
 import 'package:darkether/features/backup/presentation/backup_section.dart';
 import 'package:darkether/features/importer/presentation/importer_screen.dart';
 import 'package:darkether/features/library/presentation/library_screen.dart';
@@ -113,20 +114,22 @@ class _DarkEtherHomeShellState extends State<DarkEtherHomeShell> {
 
   @override
   Widget build(BuildContext context) {
-    return DarkEtherShell(
-      initialIndex: widget.initialTab.index,
-      selectedIndex: _selectedTabIndex,
-      onTabChanged: _selectTab,
-      libraryTab: LibraryScreen(
-        onOpenImporter: () => _selectTab(DarkEtherTab.importer.index),
-        onOpenSettings: () => _selectTab(DarkEtherTab.settings.index),
+    return IncomingArchiveListener(
+      child: DarkEtherShell(
+        initialIndex: widget.initialTab.index,
+        selectedIndex: _selectedTabIndex,
+        onTabChanged: _selectTab,
+        libraryTab: LibraryScreen(
+          onOpenImporter: () => _selectTab(DarkEtherTab.importer.index),
+          onOpenSettings: () => _selectTab(DarkEtherTab.settings.index),
+        ),
+        playlistsTab: const PlaylistsScreen(),
+        importerTab: const ImporterScreen(),
+        settingsTab: const SettingsScreen(
+          backupSection: BackupSection(),
+        ),
+        miniPlayer: const MiniPlayerBar(),
       ),
-      playlistsTab: const PlaylistsScreen(),
-      importerTab: const ImporterScreen(),
-      settingsTab: const SettingsScreen(
-        backupSection: BackupSection(),
-      ),
-      miniPlayer: const MiniPlayerBar(),
     );
   }
 }

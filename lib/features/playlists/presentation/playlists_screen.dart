@@ -4,6 +4,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:darkether/app/di.dart';
 import 'package:darkether/core/models/playlist.dart';
 import 'package:darkether/core/theme/dark_ether_theme.dart';
+import 'package:darkether/features/backup/application/backup_providers.dart';
+import 'package:darkether/features/backup/presentation/incoming_archive_import_sheet.dart';
+import 'package:darkether/features/backup/presentation/playlist_export_sheet.dart';
 import 'package:darkether/features/playlists/application/playlist_providers.dart';
 import 'package:darkether/features/playlists/presentation/playlist_detail_screen.dart';
 import 'package:darkether/features/playlists/presentation/playlist_editor_sheet.dart';
@@ -46,6 +49,35 @@ class _PlaylistsScreenState extends ConsumerState<PlaylistsScreen> {
     );
     if (confirmed != true) return;
     await ref.read(playlistsProvider.notifier).deletePlaylist(playlist.id);
+  }
+
+  Future<void> _importPlaylistArchive() async {
+    final notifier = ref.read(backupControllerProvider.notifier);
+    final picked = await notifier.pickAndInspectBackup();
+    if (!mounted) return;
+    if (picked == null) {
+      final err = ref.read(backupControllerProvider).errorMessage;
+      if (err != null && err.isNotEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(err)),
+        );
+      }
+      return;
+    }
+
+    final imported = await IncomingArchiveImportSheet.show(
+      context,
+      archivePath: picked.archivePath,
+      manifest: picked.manifest,
+    );
+    if (imported == true && mounted) {
+      final msg = ref.read(backupControllerProvider).statusMessage;
+      if (msg != null && msg.isNotEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(msg)),
+        );
+      }
+    }
   }
 
   @override
@@ -97,7 +129,12 @@ class _PlaylistsScreenState extends ConsumerState<PlaylistsScreen> {
                                 : textTheme.headlineMedium,
                           ),
                         ),
-                        const SizedBox(width: 10),
+                        SizedBox(width: compact ? 6 : 8),
+                        DarkEtherImportPlaylistButton(
+                          compact: compact,
+                          onPressed: _importPlaylistArchive,
+                        ),
+                        SizedBox(width: compact ? 6 : 8),
                         DarkEtherNewPlaylistButton(
                           compact: compact,
                           onPressed: () => PlaylistEditorSheet.show(context),
@@ -289,6 +326,11 @@ class _PlaylistsScreenState extends ConsumerState<PlaylistsScreen> {
                             trackCount: trackCounts[playlist.id] ?? 0,
                             compact: true,
                             onTap: () => _openDetail(playlist),
+                            onShare: () => PlaylistExportSheet.show(
+                              context,
+                              playlist: playlist,
+                              trackCount: trackCounts[playlist.id] ?? 0,
+                            ),
                             onEdit: () => PlaylistEditorSheet.show(
                               context,
                               initialPlaylist: playlist,
@@ -320,6 +362,11 @@ class _PlaylistsScreenState extends ConsumerState<PlaylistsScreen> {
                             playlist: playlist,
                             trackCount: trackCounts[playlist.id] ?? 0,
                             onTap: () => _openDetail(playlist),
+                            onShare: () => PlaylistExportSheet.show(
+                              context,
+                              playlist: playlist,
+                              trackCount: trackCounts[playlist.id] ?? 0,
+                            ),
                             onEdit: () => PlaylistEditorSheet.show(
                               context,
                               initialPlaylist: playlist,
@@ -352,6 +399,7 @@ class _PlaylistGridCard extends ConsumerWidget {
     required this.playlist,
     required this.trackCount,
     required this.onTap,
+    required this.onShare,
     required this.onEdit,
     required this.onDelete,
   });
@@ -359,6 +407,7 @@ class _PlaylistGridCard extends ConsumerWidget {
   final Playlist playlist;
   final int trackCount;
   final VoidCallback onTap;
+  final VoidCallback onShare;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
 
@@ -403,6 +452,7 @@ class _PlaylistGridCard extends ConsumerWidget {
                           top: 6,
                           right: 6,
                           child: _PlaylistMenuButton(
+                            onShare: onShare,
                             onEdit: onEdit,
                             onDelete: onDelete,
                             elevatedBackdrop: true,
@@ -441,6 +491,7 @@ class _PlaylistListCard extends ConsumerWidget {
     required this.trackCount,
     required this.compact,
     required this.onTap,
+    required this.onShare,
     required this.onEdit,
     required this.onDelete,
   });
@@ -449,6 +500,7 @@ class _PlaylistListCard extends ConsumerWidget {
   final int trackCount;
   final bool compact;
   final VoidCallback onTap;
+  final VoidCallback onShare;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
 
@@ -501,7 +553,11 @@ class _PlaylistListCard extends ConsumerWidget {
                   ],
                 ),
               ),
-              _PlaylistMenuButton(onEdit: onEdit, onDelete: onDelete),
+              _PlaylistMenuButton(
+                onShare: onShare,
+                onEdit: onEdit,
+                onDelete: onDelete,
+              ),
             ],
           ),
         ),
@@ -512,11 +568,13 @@ class _PlaylistListCard extends ConsumerWidget {
 
 class _PlaylistMenuButton extends StatelessWidget {
   const _PlaylistMenuButton({
+    required this.onShare,
     required this.onEdit,
     required this.onDelete,
     this.elevatedBackdrop = false,
   });
 
+  final VoidCallback onShare;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
   final bool elevatedBackdrop;
@@ -525,6 +583,15 @@ class _PlaylistMenuButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.darkEtherColors;
     const menuItems = <PopupMenuEntry<String>>[
+      PopupMenuItem<String>(
+        value: 'share',
+        child: ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          leading: Icon(Icons.share_rounded, size: 18),
+          title: Text('Compartir / Exportar'),
+        ),
+      ),
       PopupMenuItem<String>(
         value: 'edit',
         child: ListTile(
@@ -546,6 +613,7 @@ class _PlaylistMenuButton extends StatelessWidget {
     ];
 
     void handleSelected(String value) {
+      if (value == 'share') onShare();
       if (value == 'edit') onEdit();
       if (value == 'delete') onDelete();
     }
@@ -607,6 +675,55 @@ String _subtitleFor(Playlist playlist, int trackCount) {
     if (playlist.styleTag.trim().isNotEmpty) playlist.styleTag.trim(),
   ];
   return parts.join(' · ');
+}
+
+/// Compact obsidian icon CTA (`>= 48dp` touch target) for importing a
+/// `.darkether` playlist bundle directly from device storage.
+class DarkEtherImportPlaylistButton extends StatelessWidget {
+  const DarkEtherImportPlaylistButton({
+    super.key,
+    required this.onPressed,
+    this.compact = false,
+  });
+
+  final VoidCallback onPressed;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.darkEtherColors;
+    final radius = BorderRadius.circular(compact ? 14 : 16);
+
+    return Tooltip(
+      message: 'Importar playlist .darkether',
+      child: Material(
+        key: const Key('playlists_import_bundle_button'),
+        color: colors.surfaceElevated,
+        borderRadius: radius,
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onPressed,
+          borderRadius: radius,
+          splashColor: colors.neonViolet.withValues(alpha: 0.22),
+          child: Container(
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+            decoration: BoxDecoration(
+              borderRadius: radius,
+              border: Border.all(
+                color: colors.surfaceBorder,
+                width: 1.1,
+              ),
+            ),
+            child: Icon(
+              Icons.unarchive_outlined,
+              size: 20,
+              color: colors.etherGlow,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// Branded obsidian capsule CTA with a metallic violet gradient border and

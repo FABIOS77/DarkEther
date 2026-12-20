@@ -13,6 +13,8 @@ enum BackupErrorCode {
   missingManifest,
   unsupportedSchemaVersion,
   missingDatabase,
+  missingBundlePayload,
+  playlistNotFound,
   checksumMismatch,
   corruptDatabase,
   invalidPreferences,
@@ -52,11 +54,30 @@ enum BackupStage {
   extractingToStaging,
   validatingArchive,
   verifyingDatabase,
+  mergingData,
   swappingFiles,
   restoringPreferences,
   rollingBack,
   completed,
   failed,
+}
+
+/// Strategy when importing a `playlist_bundle` whose name already exists locally.
+enum PlaylistMergeStrategy {
+  /// Creates a new playlist named `<Name> (Importada)` (or `(2)`, etc.).
+  createIfNameExists,
+
+  /// Appends only missing tracks to the end of the existing playlist.
+  appendToExisting,
+}
+
+/// Mode chosen by the user when importing a `full_backup` archive.
+enum BackupImportMode {
+  /// Non-destructive merge: preserves all existing playlists, tracks, and media.
+  merge,
+
+  /// Atomic 1:1 replacement with automatic rollback on failure.
+  replaceAll,
 }
 
 /// Direction of a backup operation.
@@ -203,6 +224,54 @@ class BackupImportSummary {
   final int restoredArtworkFiles;
   final int restoredPreferencesCount;
   final int totalArchiveBytes;
+}
+
+/// Detailed non-destructive merge summary returned by `mergePlaylistBundle`
+/// and `mergeFullBackup`.
+@immutable
+class BackupMergeSummary {
+  const BackupMergeSummary({
+    required this.manifest,
+    required this.addedTracks,
+    required this.reusedTracks,
+    required this.addedPlaylists,
+    required this.updatedPlaylists,
+    required this.copiedAudioFiles,
+    required this.copiedArtworkFiles,
+    required this.totalArchiveBytes,
+    this.targetPlaylistId,
+    this.targetPlaylistName,
+  });
+
+  final BackupManifest manifest;
+  final int addedTracks;
+  final int reusedTracks;
+  final int addedPlaylists;
+  final int updatedPlaylists;
+  final int copiedAudioFiles;
+  final int copiedArtworkFiles;
+  final int totalArchiveBytes;
+  final String? targetPlaylistId;
+  final String? targetPlaylistName;
+
+  int get totalProcessedTracks => addedTracks + reusedTracks;
+
+  int get totalAffectedPlaylists => addedPlaylists + updatedPlaylists;
+
+  /// Converts into [BackupImportSummary] so shared hot-reload callbacks stay uniform.
+  BackupImportSummary toImportSummary() {
+    return BackupImportSummary(
+      result: BackupRestoreResult(
+        manifest: manifest,
+        restoredTracks: totalProcessedTracks,
+        restoredPlaylists: totalAffectedPlaylists,
+      ),
+      restoredAudioFiles: copiedAudioFiles,
+      restoredArtworkFiles: copiedArtworkFiles,
+      restoredPreferencesCount: 0,
+      totalArchiveBytes: totalArchiveBytes,
+    );
+  }
 }
 
 /// Canonical `SharedPreferences` keys used to persist backup metadata (never absolute paths).

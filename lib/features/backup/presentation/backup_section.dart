@@ -2,10 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 
-import 'package:darkether/core/contracts/backup_service.dart';
 import 'package:darkether/core/theme/dark_ether_theme.dart';
 import 'package:darkether/features/backup/application/backup_providers.dart';
 import 'package:darkether/features/backup/domain/backup_models.dart';
+import 'package:darkether/features/backup/presentation/incoming_archive_import_sheet.dart';
 
 /// Modular, multi-window-responsive backup & restore section for DarkEther.
 ///
@@ -133,21 +133,10 @@ class BackupSection extends ConsumerWidget {
       return;
     }
 
-    final confirmed = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) => _ImportConfirmationDialog(
-        archivePath: picked.archivePath,
-        manifest: picked.manifest,
-      ),
-    );
-
-    if (confirmed != true || !context.mounted) {
-      return;
-    }
-
-    await notifier.importFullBackup(
+    await IncomingArchiveImportSheet.show(
+      context,
       archivePath: picked.archivePath,
+      manifest: picked.manifest,
       beforeSwap: beforeSwap,
       onAfterRestore: onAfterRestore,
     );
@@ -722,111 +711,6 @@ class _BackupFeedbackBanner extends StatelessWidget {
           ),
         ],
       ),
-    );
-  }
-}
-
-class _ImportConfirmationDialog extends StatelessWidget {
-  const _ImportConfirmationDialog({
-    required this.archivePath,
-    required this.manifest,
-  });
-
-  final String archivePath;
-  final BackupManifest manifest;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.darkEtherColors;
-    final theme = Theme.of(context);
-
-    return AlertDialog(
-      title: Row(
-        children: <Widget>[
-          Icon(
-            Icons.warning_amber_rounded,
-            color: theme.colorScheme.error,
-          ),
-          const SizedBox(width: 10),
-          const Expanded(
-            child: Text('¿Reemplazar biblioteca actual?'),
-          ),
-        ],
-      ),
-      content: SingleChildScrollView(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Text(
-              'Al restaurar este archivo .darkether se reemplazarán tus pistas, '
-              'playlists, portadas y preferencias actuales de forma atómica. '
-              'Si el respaldo presenta fallos, se hará rollback automático.',
-              style: theme.textTheme.bodyMedium,
-            ),
-            const SizedBox(height: 14),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: colors.surfaceDark,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: colors.surfaceBorder),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Text(
-                    p.basename(archivePath),
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      color: colors.etherGlow,
-                    ),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Pistas: ${manifest.trackCount}  •  Playlists: ${manifest.playlistCount}',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: colors.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    'Exportado: ${_formatTimestamp(manifest.exportedAt)}',
-                    style: theme.textTheme.bodySmall,
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    'Esquema v${manifest.schemaVersion}  •  App ${manifest.appVersion}',
-                    style: theme.textTheme.bodySmall,
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-      actions: <Widget>[
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(false),
-          style: TextButton.styleFrom(
-            minimumSize: const Size(48, 48),
-            foregroundColor: colors.textSecondary,
-          ),
-          child: const Text('Cancelar'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(context).pop(true),
-          style: FilledButton.styleFrom(
-            minimumSize: const Size(48, 48),
-            backgroundColor: colors.primaryViolet,
-            foregroundColor: colors.textPrimary,
-          ),
-          child: const Text('Reemplazar y restaurar'),
-        ),
-      ],
     );
   }
 }

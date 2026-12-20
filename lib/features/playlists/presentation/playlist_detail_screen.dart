@@ -7,6 +7,7 @@ import 'package:darkether/app/di.dart';
 import 'package:darkether/core/models/playlist.dart';
 import 'package:darkether/core/models/track.dart';
 import 'package:darkether/core/theme/dark_ether_theme.dart';
+import 'package:darkether/features/backup/presentation/playlist_export_sheet.dart';
 import 'package:darkether/features/library/presentation/track_editor_sheet.dart';
 import 'package:darkether/features/player/application/player_providers.dart';
 import 'package:darkether/features/playlists/application/playlist_providers.dart';
@@ -70,6 +71,19 @@ class PlaylistDetailScreen extends ConsumerWidget {
           overflow: TextOverflow.ellipsis,
         ),
         actions: <Widget>[
+          IconButton(
+            key: const Key('playlist_detail_share_button'),
+            tooltip: 'Compartir / Exportar playlist',
+            icon: const Icon(Icons.share_rounded),
+            onPressed: () {
+              final tracks = tracksAsync.asData?.value;
+              PlaylistExportSheet.show(
+                context,
+                playlist: activePlaylist,
+                trackCount: tracks?.length,
+              );
+            },
+          ),
           IconButton(
             tooltip: 'Agregar pistas',
             icon: const Icon(Icons.playlist_add_rounded),

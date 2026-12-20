@@ -14,6 +14,8 @@ abstract final class BackupArchiveLayout {
   static const String manifestEntry = 'manifest.json';
   static const String databaseEntry = 'db/darkether.db';
   static const String preferencesEntry = 'prefs/settings.json';
+  static const String playlistDir = 'playlist';
+  static const String playlistBundleEntry = 'playlist/bundle.json';
   static const String mediaPrefix = 'media/';
   static const String audioPrefix = 'media/audio/';
   static const String artworkPrefix = 'media/artwork/';
@@ -99,6 +101,93 @@ class BackupPackResponse {
   final int archiveSizeBytes;
   final int audioFileCount;
   final int artworkFileCount;
+}
+
+/// Serializable track input passed into [packPlaylistBundleInIsolate].
+class PlaylistBundlePackTrackInput {
+  const PlaylistBundlePackTrackInput({
+    required this.id,
+    required this.title,
+    required this.artist,
+    required this.album,
+    required this.genre,
+    required this.category,
+    required this.durationMs,
+    required this.sourceTypeWire,
+    required this.isFavorite,
+    required this.playCount,
+    required this.createdAtIso,
+    required this.position,
+    required this.sourceAudioPath,
+    this.sourceArtworkPath,
+  });
+
+  final String id;
+  final String title;
+  final String artist;
+  final String album;
+  final String genre;
+  final String category;
+  final int durationMs;
+  final String sourceTypeWire;
+  final bool isFavorite;
+  final int playCount;
+  final String createdAtIso;
+  final int position;
+  final String sourceAudioPath;
+  final String? sourceArtworkPath;
+}
+
+/// Request payload passed to [Isolate.run] for packaging a single playlist bundle.
+class PlaylistBundlePackRequest {
+  const PlaylistBundlePackRequest({
+    required this.tempOutputPath,
+    required this.workspaceDirPath,
+    required this.appVersion,
+    required this.exportedAtIso,
+    required this.playlistId,
+    required this.playlistName,
+    required this.playlistDescription,
+    required this.playlistCategory,
+    required this.playlistStyle,
+    required this.playlistCreatedAtIso,
+    required this.playlistUpdatedAtIso,
+    required this.tracks,
+    required this.progressPort,
+    this.sourcePlaylistCoverPath,
+  });
+
+  final String tempOutputPath;
+  final String workspaceDirPath;
+  final String appVersion;
+  final String exportedAtIso;
+  final String playlistId;
+  final String playlistName;
+  final String playlistDescription;
+  final String playlistCategory;
+  final String playlistStyle;
+  final String playlistCreatedAtIso;
+  final String playlistUpdatedAtIso;
+  final String? sourcePlaylistCoverPath;
+  final List<PlaylistBundlePackTrackInput> tracks;
+  final SendPort? progressPort;
+}
+
+/// Result returned from [packPlaylistBundleInIsolate].
+class PlaylistBundlePackResponse {
+  const PlaylistBundlePackResponse({
+    required this.sha256Payload,
+    required this.packedTrackCount,
+    required this.audioFileCount,
+    required this.artworkFileCount,
+    required this.archiveSizeBytes,
+  });
+
+  final String sha256Payload;
+  final int packedTrackCount;
+  final int audioFileCount;
+  final int artworkFileCount;
+  final int archiveSizeBytes;
 }
 
 /// Request payload passed to [Isolate.run] for extracting and verifying a `.darkether` archive.
@@ -226,6 +315,7 @@ String validateArchiveEntryPath(String rawName, {required bool isDirectory}) {
   if (isDirectory) {
     final allowedDir = canonicalPosix == 'db' ||
         canonicalPosix == 'prefs' ||
+        canonicalPosix == BackupArchiveLayout.playlistDir ||
         canonicalPosix == 'media' ||
         canonicalPosix == 'media/audio' ||
         canonicalPosix == 'media/artwork' ||
@@ -243,6 +333,7 @@ String validateArchiveEntryPath(String rawName, {required bool isDirectory}) {
   final allowedFile = canonicalPosix == BackupArchiveLayout.manifestEntry ||
       canonicalPosix == BackupArchiveLayout.databaseEntry ||
       canonicalPosix == BackupArchiveLayout.preferencesEntry ||
+      canonicalPosix == BackupArchiveLayout.playlistBundleEntry ||
       canonicalPosix.startsWith(BackupArchiveLayout.audioPrefix) ||
       canonicalPosix.startsWith(BackupArchiveLayout.artworkPrefix);
 
@@ -379,6 +470,7 @@ Future<BackupPackResponse> packBackupInIsolate(
 
   final manifestMap = <String, Object?>{
     'schemaVersion': BackupManifest.currentSchemaVersion,
+    'kind': DarkEtherArchiveKind.fullBackup.wireValue,
     'appVersion': request.appVersion,
     'exportedAt': request.exportedAtIso,
     'sha256Db': sha256Db,
@@ -481,6 +573,322 @@ Future<BackupPackResponse> packBackupInIsolate(
     audioFileCount: audioCount,
     artworkFileCount: artworkCount,
   );
+}
+
+/// Top-level worker executed inside [Isolate.run] to pack a single playlist
+/// (`.darkether` with `kind: "playlist_bundle"`), computing per-track audio
+/// SHA-256 digests and packaging audio/artwork with ZIP `STORE`.
+Future<PlaylistBundlePackResponse> packPlaylistBundleInIsolate(
+  PlaylistBundlePackRequest request,
+) async {
+  void emit(
+    BackupStage stage,
+    double progress,
+    String message, {
+    int processedFiles = 0,
+    int totalFiles = 0,
+    int processedBytes = 0,
+    int totalBytes = 0,
+  }) {
+    request.progressPort?.send(<String, Object?>{
+      'operation': BackupOperationKind.export.index,
+      'stage': stage.index,
+      'progress': progress,
+      'message': message,
+      'processedFiles': processedFiles,
+      'totalFiles': totalFiles,
+      'processedBytes': processedBytes,
+      'totalBytes': totalBytes,
+    });
+  }
+
+  emit(
+    BackupStage.hashingDatabase,
+    0.08,
+    'Preparando pistas y huellas SHA-256 de la playlist...',
+  );
+
+  final entries = <PackEntrySpec>[];
+  final seenArchivePaths = <String>{};
+  final serializedTracks = <Map<String, Object?>>[];
+  var audioCount = 0;
+  var artworkCount = 0;
+
+  // Optional playlist cover.
+  String? bundleCoverRelativePath;
+  final coverSourcePath = request.sourcePlaylistCoverPath?.trim();
+  if (coverSourcePath != null && coverSourcePath.isNotEmpty) {
+    final coverFile = File(coverSourcePath);
+    if (coverFile.existsSync()) {
+      final ext = _safeExt(coverFile.path, fallback: '.jpg');
+      final safePlaylistId = _sanitizeEntrySegment(request.playlistId, 'pl');
+      final relPath = 'artwork/playlist_$safePlaylistId$ext';
+      final archivePath = '${BackupArchiveLayout.mediaPrefix}$relPath';
+      validateArchiveEntryPath(archivePath, isDirectory: false);
+      if (seenArchivePaths.add(archivePath)) {
+        final size = await coverFile.length();
+        entries.add(
+          PackEntrySpec(
+            sourcePath: coverFile.path,
+            archivePath: archivePath,
+            compressionLevel: BackupArchiveLayout.storeMediaExtensions.contains(ext)
+                ? BackupArchiveLayout.storeLevel
+                : BackupArchiveLayout.standardDeflateLevel,
+            sizeBytes: size,
+          ),
+        );
+        artworkCount++;
+      }
+      bundleCoverRelativePath = relPath;
+    }
+  }
+
+  // Collect ordered tracks + compute per-track audio SHA-256 for deduplication.
+  final totalTracks = request.tracks.length;
+  for (var i = 0; i < totalTracks; i++) {
+    final track = request.tracks[i];
+    final audioFile = File(track.sourceAudioPath);
+    if (!audioFile.existsSync()) {
+      continue;
+    }
+
+    final audioExt = _safeExt(audioFile.path, fallback: '.m4a');
+    final safeTrackId = _sanitizeEntrySegment(track.id, 'trk_$i');
+    final relAudioPath = 'audio/$safeTrackId$audioExt';
+    final archiveAudioPath = '${BackupArchiveLayout.mediaPrefix}$relAudioPath';
+    validateArchiveEntryPath(archiveAudioPath, isDirectory: false);
+
+    final audioSha = await computeFileSha256(audioFile);
+    if (seenArchivePaths.add(archiveAudioPath)) {
+      final size = await audioFile.length();
+      entries.add(
+        PackEntrySpec(
+          sourcePath: audioFile.path,
+          archivePath: archiveAudioPath,
+          compressionLevel: BackupArchiveLayout.storeLevel,
+          sizeBytes: size,
+        ),
+      );
+      audioCount++;
+    }
+
+    String? relArtworkPath;
+    final artSourcePath = track.sourceArtworkPath?.trim();
+    if (artSourcePath != null && artSourcePath.isNotEmpty) {
+      final artFile = File(artSourcePath);
+      if (artFile.existsSync()) {
+        final artExt = _safeExt(artFile.path, fallback: '.jpg');
+        final relArt = 'artwork/track_$safeTrackId$artExt';
+        final archiveArtPath = '${BackupArchiveLayout.mediaPrefix}$relArt';
+        validateArchiveEntryPath(archiveArtPath, isDirectory: false);
+        if (seenArchivePaths.add(archiveArtPath)) {
+          final size = await artFile.length();
+          entries.add(
+            PackEntrySpec(
+              sourcePath: artFile.path,
+              archivePath: archiveArtPath,
+              compressionLevel:
+                  BackupArchiveLayout.storeMediaExtensions.contains(artExt)
+                      ? BackupArchiveLayout.storeLevel
+                      : BackupArchiveLayout.standardDeflateLevel,
+              sizeBytes: size,
+            ),
+          );
+          artworkCount++;
+        }
+        relArtworkPath = relArt;
+      }
+    }
+
+    serializedTracks.add(<String, Object?>{
+      'id': track.id,
+      'title': track.title,
+      'artist': track.artist,
+      'album': track.album,
+      'genre': track.genre,
+      'category': track.category,
+      'durationMs': track.durationMs,
+      'sourceType': track.sourceTypeWire,
+      'isFavorite': track.isFavorite,
+      'playCount': track.playCount,
+      'createdAt': track.createdAtIso,
+      'position': serializedTracks.length,
+      'relativeAudioPath': relAudioPath,
+      'relativeArtworkPath': relArtworkPath,
+      'audioSha256': audioSha,
+    });
+
+    final hashFraction = totalTracks > 0 ? (i + 1) / totalTracks : 1.0;
+    emit(
+      BackupStage.hashingDatabase,
+      0.08 + (hashFraction * 0.16),
+      'Verificando pistas (${i + 1}/$totalTracks)...',
+      processedFiles: i + 1,
+      totalFiles: totalTracks,
+    );
+  }
+
+  final bundlePayload = <String, Object?>{
+    'formatVersion': 1,
+    'playlist': <String, Object?>{
+      'id': request.playlistId,
+      'name': request.playlistName,
+      'description': request.playlistDescription,
+      'category': request.playlistCategory,
+      'styleTag': request.playlistStyle,
+      'relativeCoverPath': bundleCoverRelativePath,
+      'createdAt': request.playlistCreatedAtIso,
+      'updatedAt': request.playlistUpdatedAtIso,
+    },
+    'tracks': serializedTracks,
+  };
+
+  final bundleFile = File(p.join(request.workspaceDirPath, 'bundle.json'));
+  final bundleBytes = utf8.encode(
+    const JsonEncoder.withIndent('  ').convert(bundlePayload),
+  );
+  await bundleFile.writeAsBytes(bundleBytes, flush: true);
+  final sha256Payload = await computeFileSha256(bundleFile);
+
+  final bundleSpec = PackEntrySpec(
+    sourcePath: bundleFile.path,
+    archivePath: BackupArchiveLayout.playlistBundleEntry,
+    compressionLevel: BackupArchiveLayout.standardDeflateLevel,
+    sizeBytes: bundleBytes.length,
+  );
+
+  final payloadBytes = bundleBytes.length +
+      entries.fold<int>(0, (sum, entry) => sum + entry.sizeBytes);
+
+  final manifestMap = <String, Object?>{
+    'schemaVersion': BackupManifest.currentSchemaVersion,
+    'kind': DarkEtherArchiveKind.playlistBundle.wireValue,
+    'appVersion': request.appVersion,
+    'exportedAt': request.exportedAtIso,
+    'sha256Db': sha256Payload,
+    'sha256Payload': sha256Payload,
+    'trackCount': serializedTracks.length,
+    'playlistCount': 1,
+    'playlistName': request.playlistName,
+    if (request.playlistCategory.trim().isNotEmpty)
+      'playlistCategory': request.playlistCategory.trim(),
+    if (request.playlistStyle.trim().isNotEmpty)
+      'playlistStyle': request.playlistStyle.trim(),
+    'totalBytes': payloadBytes,
+  };
+  final manifestFile = File(p.join(request.workspaceDirPath, 'manifest.json'));
+  final manifestBytes = utf8.encode(
+    const JsonEncoder.withIndent('  ').convert(manifestMap),
+  );
+  await manifestFile.writeAsBytes(manifestBytes, flush: true);
+
+  final allEntries = <PackEntrySpec>[
+    PackEntrySpec(
+      sourcePath: manifestFile.path,
+      archivePath: BackupArchiveLayout.manifestEntry,
+      compressionLevel: BackupArchiveLayout.standardDeflateLevel,
+      sizeBytes: manifestBytes.length,
+    ),
+    bundleSpec,
+    ...entries,
+  ];
+
+  final totalBytes = payloadBytes + manifestBytes.length;
+  final totalFiles = allEntries.length;
+
+  emit(
+    BackupStage.packagingArchive,
+    0.26,
+    'Empaquetando playlist (${serializedTracks.length} pistas)...',
+    processedFiles: 0,
+    totalFiles: totalFiles,
+    processedBytes: 0,
+    totalBytes: totalBytes,
+  );
+
+  final tempOutFile = File(request.tempOutputPath);
+  if (!tempOutFile.parent.existsSync()) {
+    await tempOutFile.parent.create(recursive: true);
+  }
+  if (tempOutFile.existsSync()) {
+    await tempOutFile.delete();
+  }
+
+  final encoder = ZipFileEncoder();
+  encoder.create(
+    tempOutFile.path,
+    level: BackupArchiveLayout.standardDeflateLevel,
+  );
+
+  var processedFiles = 0;
+  var processedBytes = 0;
+  var encoderClosed = false;
+
+  try {
+    for (final spec in allEntries) {
+      await encoder.addFile(
+        File(spec.sourcePath),
+        spec.archivePath,
+        spec.compressionLevel,
+      );
+      processedFiles++;
+      processedBytes += spec.sizeBytes;
+
+      final fraction = totalBytes > 0
+          ? processedBytes / totalBytes
+          : processedFiles / totalFiles;
+      emit(
+        BackupStage.packagingArchive,
+        0.26 + (fraction * 0.69),
+        'Empaquetando ($processedFiles/$totalFiles): ${spec.archivePath}',
+        processedFiles: processedFiles,
+        totalFiles: totalFiles,
+        processedBytes: processedBytes,
+        totalBytes: totalBytes,
+      );
+    }
+    await encoder.close();
+    encoderClosed = true;
+  } catch (_) {
+    if (!encoderClosed) {
+      try {
+        await encoder.close();
+      } catch (_) {}
+    }
+    if (tempOutFile.existsSync()) {
+      try {
+        await tempOutFile.delete();
+      } catch (_) {}
+    }
+    rethrow;
+  }
+
+  final archiveSizeBytes = await tempOutFile.length();
+  return PlaylistBundlePackResponse(
+    sha256Payload: sha256Payload,
+    packedTrackCount: serializedTracks.length,
+    audioFileCount: audioCount,
+    artworkFileCount: artworkCount,
+    archiveSizeBytes: archiveSizeBytes,
+  );
+}
+
+/// Computes SHA-256 digests for a map of `id -> absoluteFilePath` off the UI
+/// thread, omitting missing or unreadable files cleanly.
+Future<Map<String, String>> computeFileSha256MapInIsolate(
+  Map<String, String> idToAbsolutePath,
+) async {
+  final result = <String, String>{};
+  for (final entry in idToAbsolutePath.entries) {
+    final file = File(entry.value);
+    if (!file.existsSync()) continue;
+    try {
+      result[entry.key] = await computeFileSha256(file);
+    } catch (_) {
+      // Skip unreadable file without aborting deduplication.
+    }
+  }
+  return result;
 }
 
 /// Top-level worker executed inside [Isolate.run] to strictly validate a
@@ -684,49 +1092,95 @@ Future<BackupExtractResponse> extractAndValidateBackupInIsolate(
     );
     final manifest = BackupManifest.fromJson(manifestMap);
 
-    final dbFile = File(
-      p.joinAll(<String>[
-        canonicalStaging,
-        ...BackupArchiveLayout.databaseEntry.split('/'),
-      ]),
-    );
-    if (!dbFile.existsSync() || await dbFile.length() < 16) {
-      throw const BackupException(
-        BackupErrorCode.missingDatabase,
-        'El archivo .darkether no contiene una base de datos SQLite válida.',
+    final String computedSha256;
+    var hasPrefs = false;
+
+    if (manifest.isPlaylistBundle) {
+      final bundleFile = File(
+        p.joinAll(<String>[
+          canonicalStaging,
+          ...BackupArchiveLayout.playlistBundleEntry.split('/'),
+        ]),
       );
-    }
+      if (!bundleFile.existsSync() || await bundleFile.length() == 0) {
+        throw const BackupException(
+          BackupErrorCode.missingBundlePayload,
+          'El paquete de playlist no contiene playlist/bundle.json.',
+        );
+      }
 
-    await _assertSqliteHeaderMagic(dbFile);
+      computedSha256 = await computeFileSha256(bundleFile);
+      if (computedSha256 != manifest.sha256Db.trim().toLowerCase()) {
+        throw BackupException(
+          BackupErrorCode.checksumMismatch,
+          'Checksum SHA-256 de playlist/bundle.json no coincide '
+          '(esperado ${manifest.sha256Db}, obtenido $computedSha256).',
+        );
+      }
 
-    final computedSha256 = await computeFileSha256(dbFile);
-    if (computedSha256 != manifest.sha256Db.trim().toLowerCase()) {
-      throw BackupException(
-        BackupErrorCode.checksumMismatch,
-        'Checksum SHA-256 de darkether.db no coincide '
-        '(esperado ${manifest.sha256Db}, obtenido $computedSha256).',
-      );
-    }
-
-    final prefsFile = File(
-      p.joinAll(<String>[
-        canonicalStaging,
-        ...BackupArchiveLayout.preferencesEntry.split('/'),
-      ]),
-    );
-    final hasPrefs = prefsFile.existsSync();
-    if (hasPrefs) {
       try {
-        final decoded = jsonDecode(await prefsFile.readAsString());
-        if (decoded is! Map<String, dynamic>) {
-          throw const FormatException('prefs/settings.json debe ser un objeto JSON.');
+        final decoded = jsonDecode(await bundleFile.readAsString());
+        if (decoded is! Map<String, dynamic> ||
+            decoded['playlist'] is! Map<String, dynamic> ||
+            decoded['tracks'] is! List) {
+          throw const FormatException(
+            'playlist/bundle.json no tiene la estructura esperada.',
+          );
         }
       } catch (error) {
         throw BackupException(
-          BackupErrorCode.invalidPreferences,
-          'El archivo prefs/settings.json está corrupto.',
+          BackupErrorCode.missingBundlePayload,
+          'El archivo playlist/bundle.json está corrupto.',
           cause: error,
         );
+      }
+    } else {
+      final dbFile = File(
+        p.joinAll(<String>[
+          canonicalStaging,
+          ...BackupArchiveLayout.databaseEntry.split('/'),
+        ]),
+      );
+      if (!dbFile.existsSync() || await dbFile.length() < 16) {
+        throw const BackupException(
+          BackupErrorCode.missingDatabase,
+          'El archivo .darkether no contiene una base de datos SQLite válida.',
+        );
+      }
+
+      await _assertSqliteHeaderMagic(dbFile);
+
+      computedSha256 = await computeFileSha256(dbFile);
+      if (computedSha256 != manifest.sha256Db.trim().toLowerCase()) {
+        throw BackupException(
+          BackupErrorCode.checksumMismatch,
+          'Checksum SHA-256 de darkether.db no coincide '
+          '(esperado ${manifest.sha256Db}, obtenido $computedSha256).',
+        );
+      }
+
+      final prefsFile = File(
+        p.joinAll(<String>[
+          canonicalStaging,
+          ...BackupArchiveLayout.preferencesEntry.split('/'),
+        ]),
+      );
+      hasPrefs = prefsFile.existsSync();
+      if (hasPrefs) {
+        try {
+          final decoded = jsonDecode(await prefsFile.readAsString());
+          if (decoded is! Map<String, dynamic>) {
+            throw const FormatException(
+              'prefs/settings.json debe ser un objeto JSON.',
+            );
+          }
+        } catch (error) {
+          throw BackupException(
+            BackupErrorCode.invalidPreferences,
+            'El archivo prefs/settings.json está corrupto.',
+            cause: error,
+          );
+        }
       }
     }
 
@@ -789,6 +1243,7 @@ Future<Map<String, Object?>> inspectBackupInIsolate(
 
     ArchiveFile? manifestEntry;
     ArchiveFile? dbEntry;
+    ArchiveFile? bundleEntry;
 
     for (final entry in archive) {
       if (entry.isSymbolicLink) {
@@ -807,6 +1262,8 @@ Future<Map<String, Object?>> inspectBackupInIsolate(
         manifestEntry = entry;
       } else if (normalized == BackupArchiveLayout.databaseEntry) {
         dbEntry = entry;
+      } else if (normalized == BackupArchiveLayout.playlistBundleEntry) {
+        bundleEntry = entry;
       }
     }
 
@@ -814,12 +1271,6 @@ Future<Map<String, Object?>> inspectBackupInIsolate(
       throw const BackupException(
         BackupErrorCode.missingManifest,
         'El archivo .darkether no contiene manifest.json.',
-      );
-    }
-    if (dbEntry == null) {
-      throw const BackupException(
-        BackupErrorCode.missingDatabase,
-        'El archivo .darkether no contiene db/darkether.db.',
       );
     }
 
@@ -830,7 +1281,24 @@ Future<Map<String, Object?>> inspectBackupInIsolate(
         'manifest.json está vacío.',
       );
     }
-    return _parseAndValidateManifestBytes(rawBytes);
+    final manifestMap = _parseAndValidateManifestBytes(rawBytes);
+    final parsedManifest = BackupManifest.fromJson(manifestMap);
+
+    if (parsedManifest.isPlaylistBundle) {
+      if (bundleEntry == null) {
+        throw const BackupException(
+          BackupErrorCode.missingBundlePayload,
+          'El archivo .darkether no contiene playlist/bundle.json.',
+        );
+      }
+    } else if (dbEntry == null) {
+      throw const BackupException(
+        BackupErrorCode.missingDatabase,
+        'El archivo .darkether no contiene db/darkether.db.',
+      );
+    }
+
+    return manifestMap;
   } finally {
     await inputStream.close();
   }
@@ -945,13 +1413,14 @@ Map<String, Object?> _parseAndValidateManifestBytes(List<int> bytes) {
     );
   }
 
-  final rawSha = map['sha256Db'];
+  final rawSha = map['sha256Db'] ?? map['sha256Payload'];
   if (rawSha is! String || !RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(rawSha.trim())) {
     throw const BackupException(
       BackupErrorCode.checksumMismatch,
-      'manifest.json contiene un sha256Db ausente o malformado.',
+      'manifest.json contiene un checksum SHA-256 ausente o malformado.',
     );
   }
+  map['sha256Db'] = rawSha.trim().toLowerCase();
 
   final rawExportedAt = map['exportedAt'];
   if (rawExportedAt is! String || DateTime.tryParse(rawExportedAt) == null) {
@@ -962,6 +1431,22 @@ Map<String, Object?> _parseAndValidateManifestBytes(List<int> bytes) {
   }
 
   return map;
+}
+
+String _safeExt(String path, {required String fallback}) {
+  final ext = p.extension(path).toLowerCase().trim();
+  if (ext.isEmpty || ext.length > 10 || !RegExp(r'^\.[a-z0-9]+$').hasMatch(ext)) {
+    return fallback;
+  }
+  return ext;
+}
+
+String _sanitizeEntrySegment(String raw, String fallback) {
+  final cleaned = raw.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+  if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') {
+    return fallback;
+  }
+  return cleaned;
 }
 
 Future<void> _assertSqliteHeaderMagic(File dbFile) async {

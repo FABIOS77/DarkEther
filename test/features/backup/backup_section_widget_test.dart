@@ -49,6 +49,9 @@ class _FakeBackupService implements DarkEtherBackupService {
   bool failNextImport = false;
   int exportCallCount = 0;
   int importCallCount = 0;
+  int mergeFullCallCount = 0;
+  int mergePlaylistCallCount = 0;
+  int exportPlaylistCallCount = 0;
   DateTime? lastExportedAt;
 
   @override
@@ -106,6 +109,82 @@ class _FakeBackupService implements DarkEtherBackupService {
         playlistCount: 2,
       ),
       sizeBytes: 12698,
+    );
+  }
+
+  @override
+  Future<BackupExportResult> exportPlaylistBundle({
+    required String playlistId,
+    required String destinationPath,
+    BackupProgressCallback? onProgress,
+  }) async {
+    exportPlaylistCallCount++;
+    final now = DateTime.utc(2026, 12, 20, 10, 30);
+    return BackupExportResult(
+      archivePath: destinationPath,
+      manifest: BackupManifest(
+        kind: DarkEtherArchiveKind.playlistBundle,
+        appVersion: '1.0.1',
+        exportedAt: now,
+        sha256Db: 'b' * 64,
+        trackCount: 2,
+        playlistCount: 1,
+        playlistName: 'Shared Mix',
+      ),
+      sizeBytes: 4096,
+    );
+  }
+
+  @override
+  Future<BackupMergeSummary> mergePlaylistBundle({
+    required String archivePath,
+    PlaylistMergeStrategy strategy = PlaylistMergeStrategy.createIfNameExists,
+    BackupProgressCallback? onProgress,
+  }) async {
+    mergePlaylistCallCount++;
+    if (failNextImport) {
+      throw const BackupException(
+        BackupErrorCode.checksumMismatch,
+        'Checksum SHA-256 inválido. Biblioteca anterior intacta.',
+      );
+    }
+    final manifest = await inspectBackup(archivePath: archivePath);
+    return BackupMergeSummary(
+      manifest: manifest,
+      addedTracks: 2,
+      reusedTracks: 1,
+      addedPlaylists: 1,
+      updatedPlaylists: 0,
+      copiedAudioFiles: 2,
+      copiedArtworkFiles: 1,
+      totalArchiveBytes: 4096,
+      targetPlaylistId: 'pl-merged',
+      targetPlaylistName: manifest.playlistName ?? 'Shared Mix',
+    );
+  }
+
+  @override
+  Future<BackupMergeSummary> mergeFullBackup({
+    required String archivePath,
+    BackupProgressCallback? onProgress,
+  }) async {
+    mergeFullCallCount++;
+    if (failNextImport) {
+      throw const BackupException(
+        BackupErrorCode.checksumMismatch,
+        'Checksum SHA-256 inválido. Biblioteca anterior intacta.',
+      );
+    }
+    final manifest = await inspectBackup(archivePath: archivePath);
+    return BackupMergeSummary(
+      manifest: manifest,
+      addedTracks: 4,
+      reusedTracks: 0,
+      addedPlaylists: 2,
+      updatedPlaylists: 0,
+      copiedAudioFiles: 4,
+      copiedArtworkFiles: 2,
+      totalArchiveBytes: 12698,
     );
   }
 
@@ -300,15 +379,19 @@ void main() {
         await tester.pumpAndSettle();
         expect(helper.savedSourcePath, isNotNull);
 
-        // Import flow with mandatory replacement confirmation dialog.
+        // Import flow with smart sheet: switch to Replace 1:1 and confirm.
         helper.pickedPath = helper.sharedPath;
         await tester.tap(find.text('Importar respaldo .darkether'));
         await tester.pumpAndSettle();
 
-        expect(find.text('¿Reemplazar biblioteca actual?'), findsOneWidget);
+        expect(find.text('Combinar con mi biblioteca (recomendado)'), findsOneWidget);
+        expect(find.text('Reemplazar todo 1:1'), findsOneWidget);
         expect(find.textContaining('Pistas: 4'), findsOneWidget);
 
-        await tester.tap(find.text('Reemplazar y restaurar'));
+        await tester.tap(find.byKey(const Key('full_backup_mode_replace')));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('incoming_import_confirm_button')));
         await tester.pumpAndSettle();
 
         expect(beforeSwapCalled, isTrue);
@@ -336,12 +419,12 @@ void main() {
 
         await tester.tap(find.text('Importar respaldo .darkether'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Reemplazar y restaurar'));
+        await tester.tap(find.byKey(const Key('incoming_import_confirm_button')));
         await tester.pumpAndSettle();
 
         expect(
           find.text('Checksum SHA-256 inválido. Biblioteca anterior intacta.'),
-          findsOneWidget,
+          findsAtLeastNWidgets(1),
         );
       },
     );

@@ -391,7 +391,7 @@ void main() {
       expect(find.text('Verificado'), findsOneWidget);
 
       // Scroll to the bottom brand card to verify the OTA patch version label.
-      final otaLabel = find.text('DarkEther v1.0.0+1 · Patch 2 (Keyboard Fix)');
+      final otaLabel = find.text('DarkEther v1.0.1+2 · Shorebird OTA Ready');
       await tester.dragUntilVisible(
         otaLabel,
         find.byType(ListView),

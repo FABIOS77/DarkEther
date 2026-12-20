@@ -45,6 +45,39 @@
                 <category android:name="android.intent.category.APP_MUSIC" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
+            <!-- Open .darkether files directly by extension from file managers, Downloads, Telegram & WhatsApp -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.darkether" />
+                <data android:pathPattern=".*\\..*\\.darkether" />
+                <data android:pathPattern=".*\\..*\\..*\\.darkether" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.darkether" />
+            </intent-filter>
+            <!-- Open opaque content:// URIs (e.g. WhatsApp/Telegram) served as octet-stream, x-darkether or zip -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-darkether" />
+                <data android:mimeType="application/zip" />
+            </intent-filter>
+            <!-- Receive .darkether archives via Android Share sheet ("Compartir > DarkEther") -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-darkether" />
+                <data android:mimeType="application/zip" />
+            </intent-filter>
         </activity>
 
         <!-- audio_service foreground playback service (AGENT-3) -->

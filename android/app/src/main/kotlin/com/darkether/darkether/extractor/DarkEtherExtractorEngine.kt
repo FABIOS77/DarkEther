@@ -882,7 +882,10 @@ class DarkEtherExtractorEngine(
             addOption("-x")
             addOption("--audio-format", format)
             addOption("--audio-quality", "0")
-            addOption("-f", "bestaudio/best")
+            // Prefer the full muxed video stream so TikTok videos longer than 60s
+            // don't fall back to the truncated 60s background sound track, while
+            // keeping `bestaudio` fallback for photo-mode posts.
+            addOption("-f", "best[vcodec!=none][acodec!=none]/best/bestaudio")
             addOption("--socket-timeout", SOCKET_TIMEOUT_SECONDS)
             addOption("--retries", NETWORK_RETRIES)
             addOption("--fragment-retries", NETWORK_RETRIES)
